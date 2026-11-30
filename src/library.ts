@@ -139,6 +139,22 @@ export function inheritedProtection(
     .get(path, library);
   return orphan ? "unknown" : "unprocessed";
 }
+
+export function reconcileProtection(db: DatabaseSync, library: string): void {
+  // Complete discovery can identify imported evidence after its duplicates.
+  // Persist it before conversion changes any matching archive's fingerprint.
+  const update = db.prepare(
+    "UPDATE archives AS a SET lossy_state=?,updated_at=? " +
+      "WHERE a.library_id=? AND a.fingerprint IS NOT NULL " +
+      "AND a.lossy_state<>'lossy' AND a.lossy_state<>? " +
+      "AND EXISTS (SELECT 1 FROM archives AS evidence " +
+      "WHERE evidence.library_id=a.library_id AND evidence.fingerprint=a.fingerprint " +
+      "AND evidence.lossy_state=?)",
+  );
+  for (const protection of ["lossy", "unknown"] as const) {
+    update.run(protection, now(), library, protection, protection);
+  }
+}
 export function addIssue(
   db: DatabaseSync,
   archiveId: string,

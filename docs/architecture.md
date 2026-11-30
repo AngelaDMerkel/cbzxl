@@ -48,6 +48,8 @@ unrecognized directories are not removed.
 ## Durable evidence
 
 Accepted lossy or uncertain history is a separate archive protection state.
+After discovery, matching fingerprints share the strongest recorded protection
+before conversion starts, including evidence imported without a fingerprint.
 Policy changes and review notes do not reset it. Replaced path generations
 inherit conservative protection. Failed attempts and rejected candidates do not
 establish accepted lossy history. The initial UI deliberately has no override

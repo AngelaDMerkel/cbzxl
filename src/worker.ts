@@ -27,6 +27,7 @@ import {
   archiveAt,
   archiveById,
   inheritedProtection,
+  reconcileProtection,
   nextRun,
   recordOutcome,
   snapshot,
@@ -340,6 +341,7 @@ export class Worker {
       this.db
         .prepare("UPDATE runs SET found=? WHERE id=?")
         .run(candidates.length, run.id);
+      reconcileProtection(this.db, library.id);
     });
     if (run.archive_id && !candidates.length)
       throw new Error(
@@ -350,7 +352,7 @@ export class Worker {
     for (const archive of candidates) {
       signal.throwIfAborted();
       this.current!.fraction = 0;
-      await this.process(run, archive, signal);
+      await this.process(run, archiveById(this.db, archive.id)!, signal);
       this.current!.checked = Number(
         this.db.prepare("SELECT checked FROM runs WHERE id=?").get(run.id)![
           "checked"

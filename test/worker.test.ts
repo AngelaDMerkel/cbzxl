@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import type { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   configFromEnv,
   prepareDirectories,
@@ -19,6 +20,7 @@ import { activeLibrary, enqueue, totals } from "../src/library.ts";
 import { exists, hashFile } from "../src/files.ts";
 import { recoverTransfers } from "../src/transfers.ts";
 import { Worker } from "../src/worker.ts";
+import { migrate } from "../src/migrate.ts";
 import yauzl from "yauzl";
 import yazl from "yazl";
 
@@ -140,6 +142,144 @@ test("corrupt candidate output never quarantines a valid source", async (t) => {
     );
   } finally {
     failure.mock.restore();
+    await f.close();
+  }
+});
+
+for (const protection of ["lossy", "unknown"] as const) {
+  for (const knownFirst of [false, true]) {
+    test(
+      "imported " +
+        protection +
+        " evidence protects duplicates regardless of scan order: " +
+        knownFirst,
+      async () => {
+        const f = await fixture(true);
+        let imported: DatabaseSync | undefined;
+        let worker: Worker | undefined;
+        try {
+          const knownName = knownFirst ? "a-known.cbz" : "z-known.cbz";
+          const copyName = knownFirst ? "z-copy.cbz" : "a-copy.cbz";
+          const known = await f.book(knownName);
+          const copy = join(f.config.source, copyName);
+          await fs.copyFile(known, copy);
+          const original = await hashFile(copy),
+            size = (await fs.stat(known)).size;
+          const legacyPath = join(f.dir, "legacy.db"),
+            target = join(f.dir, "migrated.db");
+          const legacy = new DatabaseSync(legacyPath);
+          try {
+            legacy.exec(
+              await fs.readFile(
+                new URL("./fixtures/python-v3.sql", import.meta.url),
+                "utf8",
+              ),
+            );
+            legacy
+              .prepare(
+                "UPDATE archives SET path=?,original_size=?,final_size=?,lossy_pages=?",
+              )
+              .run(
+                knownName,
+                size + 1000,
+                size,
+                protection === "lossy" ? 1 : 0,
+              );
+            legacy.prepare("UPDATE archive_results SET path=?").run(knownName);
+            legacy.prepare("UPDATE page_decisions SET path=?").run(knownName);
+          } finally {
+            legacy.close();
+          }
+          await migrate({
+            source: legacyPath,
+            target,
+            sourceRoot: f.config.source,
+          });
+          imported = openDatabase(target);
+          assert.equal(
+            imported.prepare("SELECT fingerprint FROM archives").get()![
+              "fingerprint"
+            ],
+            null,
+          );
+          const library = activeLibrary(imported, f.config.source);
+          worker = new Worker(
+            imported,
+            { ...f.config, database: target },
+            f.tools,
+          );
+          await worker.initialize();
+          const run = async (mode: "lossless" | "lossy") => {
+            const id = enqueue(
+              imported!,
+              library,
+              parsePolicy({ mode, effort: 1 }),
+              "all",
+            );
+            worker!.wake();
+            await worker!.idle();
+            return id;
+          };
+          const first = await run("lossy");
+          assert.equal(
+            imported
+              .prepare("SELECT outcome FROM results WHERE run_id=? AND path=?")
+              .get(first, copyName)!["outcome"],
+            "blocked",
+          );
+          assert.equal(
+            imported
+              .prepare("SELECT lossy_state FROM archives WHERE path=?")
+              .get(copyName)!["lossy_state"],
+            protection,
+          );
+          assert.equal(await hashFile(copy), original);
+          assert.equal(
+            await exists(join(f.config.converted!, copyName)),
+            false,
+          );
+          worker.tools = {
+            ...f.tools,
+            encoder: join(f.dir, "unavailable-encoder"),
+          };
+          await run("lossless");
+          worker.tools = f.tools;
+          const retry = await run("lossy");
+          assert.equal(
+            imported
+              .prepare("SELECT outcome FROM results WHERE run_id=? AND path=?")
+              .get(retry, copyName)!["outcome"],
+            "blocked",
+          );
+          // A valid lossless run may change the known archive's fingerprint first.
+          await run("lossless");
+          assert.equal(
+            imported
+              .prepare("SELECT lossy_state FROM archives WHERE path=?")
+              .get(copyName)!["lossy_state"],
+            protection,
+          );
+          assert.equal(await exists(join(f.config.converted!, copyName)), true);
+        } finally {
+          await worker?.close();
+          imported?.close();
+          await f.close();
+        }
+      },
+    );
+  }
+}
+
+test("a genuinely new archive remains eligible for explicitly requested lossy conversion", async () => {
+  const f = await fixture();
+  try {
+    await f.book("new.cbz");
+    assert.equal((await f.run("lossy"))["optimized"], 1);
+    assert.equal(
+      f.db.prepare("SELECT lossy_state FROM archives").get()!["lossy_state"],
+      "lossy",
+    );
+  } finally {
     await f.close();
   }
 });
