@@ -1,48 +1,122 @@
 # Configuration
 
-Native startup loads `.env`; Compose loads the same file and supplies its
-container bind address, database, and scratch paths. Restart after changing it.
+Native startup reads `.env`. Compose reads the same file and sets the app's
+internal bind address, port, database and scratch paths. Restart the native
+app or run `docker compose up -d cbzxl` after editing environment settings.
 
 | Variable | Native default | Purpose |
 | --- | --- | --- |
 | `SOURCE_DIR` | `./comics` | Existing source library, scanned recursively for CBZ files. |
-| `CONVERTED_DIR` | Disabled | Verified smaller archives only; preserve relative paths and remove the old source after durable publication. |
+| `CONVERTED_DIR` | Disabled | Verified smaller archives only. Preserve relative paths and remove the old source after durable publication. |
 | `QUARANTINE_DIR` | Disabled | Invalid/corrupt source archives only, with bytes and review history preserved. |
-| `DB_PATH` | `./data/cbzxl.sqlite3` | New schema SQLite database. |
-| `SCRATCH_DIR` | `./data/work` | Private temporary workspaces, outside the library. |
+| `DB_PATH` | `./data/cbzxl.sqlite3` | Local SQLite database. One application process owns it at a time. |
+| `SCRATCH_DIR` | `./data/work` | Private temporary workspaces outside the library. Startup tests a write, sync and removal here. |
 | `HOST` | `127.0.0.1` | Native HTTP bind address. Compose supplies `0.0.0.0` inside its network. |
-| `PORT` | `5000` | Native port; Compose uses this as the host port. |
+| `PORT` | `5000` | Native port. Compose uses this as the host port. |
+| `ALLOWED_HOSTS` | Unset | Additional names or IP addresses accepted in the HTTP `Host` header. |
 | `API_TOKEN` | Unset | Optional bearer token for all API routes. |
 | `ENCODER_EFFORT` | `7` | Default effort, 1–10. A saved UI setting overrides this for new runs. |
-| `CPU_LIMIT` | Up to `2` | Threads per native codec, 1–64; Compose also caps CPU. |
+| `CPU_LIMIT` | Up to `2` | Threads per native codec, 1–64. Compose also caps CPU. |
 | `MEMORY_LIMIT_MB` | `2048` | Processing estimate and ImageMagick budget, 128–65536 MB. |
 | `ARCHIVE_STABLE_SECONDS` | `2` | Minimum time since modification before processing. |
 | `MAX_ARCHIVE_MB` | `8192` | Maximum source and expanded archive size, 1–65536 MB. |
 | `MAX_ARCHIVE_ENTRIES` | `10000` | Maximum ZIP entries, 1–100000. |
 | `COMMAND_TIMEOUT_SECONDS` | `600` | Maximum time per native command, 1–86400 seconds. |
 
-Blank optional destinations are disabled. Enabled paths are validated rather
-than silently falling back to source replacement. Converted/quarantine folders
-may be descendants of the source, in which case discovery excludes them, but
-neither may contain the source or overlap the other. Symbolic links and special
-files are not followed during discovery or publication.
+## Access through a reverse proxy
 
-The UI stores the library name, enabled state, and encoder effort in SQLite.
-Pausing the library prevents new runs. Ordinary Start uses lossless mode and
-processes new, changed, or unsuccessful source archives. Run options can select
-all source archives and explicitly choose lossy distance (greater than zero,
-at most 3). The queue is bounded to 20 active/pending runs and executes one
-archive at a time. Review details support a lossless retry of a selected
-available archive. Quarantined files require an operator's inspection before
-they are manually returned to the source.
+The default Compose port is reachable on the host's loopback interface.
+The app accepts `localhost`, `127.0.0.1`, `[::1]` and the specific address
+or name it binds to. A wildcard bind such as `0.0.0.0` inside Docker does
+not authorize public hostnames.
 
-The source and converted directories form one logical library. Quarantine is
-excluded from its size/format totals. Historical savings count accepted
-conversions once, retain imported baselines and corrections, and do not count
-routing or quarantine as savings. Format graphs show measured inventory and
-gaps where a complete inventory is unavailable. They never infer old format
-counts from today's files.
+Before sharing access, set `API_TOKEN`, terminate HTTPS at the proxy and
+add the public names to `.env`. This example allows two names.
 
-One process owns the database through SQLite locks. Use a local filesystem for
-the database and stop the app before migration. Multiple legacy libraries remain
-preserved; the one matching `SOURCE_DIR` is active for processing and the UI.
+```dotenv
+ALLOWED_HOSTS=reader.example.org,books.example.org
+```
+
+Separate names with commas. Use brackets for IPv6 and omit schemes, ports,
+paths and wildcards. Forward the original `Host` header including any
+nondefault port. When the browser sends an `Origin`, its host and port must
+match. The app checks `Host` directly and ignores `X-Forwarded-Host`.
+
+Use `GET /live` to check the HTTP process and `GET /health` to check
+readiness. A stalled worker returns 503 from `/health`.
+An individual archive error goes to review and leaves the worker available.
+
+## Storage and inventory
+
+Create `SOURCE_DIR` before startup. A blank `CONVERTED_DIR` selects in-place
+replacement. A blank `QUARANTINE_DIR` keeps invalid archives in the source.
+The app validates enabled destinations and can create them. They may be
+descendants of the source, where discovery skips them during the source scan.
+Neither may contain the source or overlap the other. Keep scratch space
+separate. Discovery skips symbolic links and special files.
+
+Source and converted archives form one library. Missing, offline and
+quarantined archives are excluded from current totals. Disabling
+`CONVERTED_DIR` marks its inventory offline. Restore the directory setting
+and run a scan to make those records available again. History and savings
+survive the change. Inspect quarantined files before manually returning
+them to the source. The location in history describes the last recorded
+file, so a source location can also represent an in-place replacement.
+
+Historical savings count accepted conversions once and preserve imported
+baselines and corrections. Moving or quarantining files adds no savings.
+The daily charts use the latest recorded measurement per UTC day.
+An interrupted scan, a deferred file or an unresolved transfer can leave
+the current inventory incomplete. Such scans do not create a new snapshot.
+Partial format inventories appear as gaps. Use the arrow keys on a chart
+to compare dates or expand its data table.
+
+## Starting and pausing work
+
+The Settings page saves the library name, enabled state and encoder effort
+in SQLite. Clearing **Enable new runs** and saving prevents new submissions.
+Active work can finish and pending runs stay queued, including across
+restarts. Re-enable the library to resume. Use **Stop** to cancel active
+work or open the run list to cancel a queued job. The queue holds up to 20
+active or pending jobs and the worker processes one archive at a time.
+
+**Start** uses lossless mode for new, changed or unsuccessful source archives.
+Run options can include all source archives and allow an explicit lossy
+distance greater than zero and at most 3. Resolve deferred inputs and transfer
+conflicts before starting a lossy run. Review details allow a lossless retry
+of an available archive. Each review and reopening records the note and time.
+Reviewing an issue leaves lossy protection in place.
+
+## Moving an existing library
+
+Each queued job belongs to a particular library and source root. A startup
+with an unknown `SOURCE_DIR` stops to prevent work on the wrong files. When
+several imported libraries share a database, the one matching `SOURCE_DIR`
+is active. For an unrelated collection use its own database.
+
+To move the same library, finish or cancel all work and resolve any transfers
+at the original location first. Stop the app, back up the library and
+configuration, move the files and set `SOURCE_DIR` to the new existing
+directory. Keep the original `DB_PATH`. Run `remap-source OLD_ROOT` with
+the **old** absolute path stored in the database. This native example
+assumes the library used to live at `/mnt/books`.
+
+```sh
+node --env-file=.env src/cli.ts remap-source /mnt/books
+node --env-file=.env src/cli.ts check
+```
+
+With Compose, use paths inside the container. This example moves the mapping
+from `/library/source` to the new `SOURCE_DIR` under the mounted library.
+
+```sh
+docker compose run --rm cbzxl node src/cli.ts remap-source /library/source
+docker compose run --rm cbzxl node src/cli.ts check
+```
+
+The command updates the library mapping only. It requires one matching old
+root and an unused new root. It refuses pending transfers and queued,
+running or stopping jobs anywhere in the database. If it refuses a move,
+restore access to the original location and resolve the pending work before
+retrying. After the check passes, start the app and run a lossless scan.
+For a database from an older version, follow the [migration guide](migration.md).
