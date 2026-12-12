@@ -94,6 +94,50 @@ encoding and decoding, and the number of archives inspected at once
 (up to four). Conversion still processes one archive at a time. Lowering
 `CPU_LIMIT` before restarting also caps previously queued work.
 
+## Scheduling runs
+
+CBZXL runs one optional schedule per library in the server process. No
+browser needs to stay open. `GET /api/schedule` returns `schedule`,
+`nextRun` (a UTC timestamp) and `error`. All three are null before setup.
+
+Use `PUT /api/schedule` with a complete JSON object, `Content-Type:
+application/json`, `X-CBZXL-Request: 1`, and the same authorization as
+other API calls. The following example saves a disabled schedule for
+Mondays, Wednesdays and Fridays at 2 AM in New York.
+
+```json
+{
+  "enabled": false,
+  "kind": "weekly",
+  "days": [1, 3, 5],
+  "time": "02:00",
+  "timeZone": "America/New_York",
+  "scope": "changed",
+  "policy": { "mode": "lossless", "effort": 7, "threads": 1 }
+}
+```
+
+Set `enabled` to true to start scheduling. Set it back to false to
+stop future runs. Use weekday numbers 0 (Sunday) through 6 (Saturday),
+or select all seven to run daily. The time uses a 24-hour clock in the
+specified IANA time zone. A missing local minute during a clock change
+is skipped. A repeated minute runs only on its first occurrence.
+
+For an interval, replace the weekly fields with `"kind": "interval"` and
+`"hours": 6` for every six hours. Use a whole number from 1 to 168.
+Saving starts a new interval. The first run is one interval later.
+
+The schedule stores its own run settings. Use `changed` for new, changed
+or unsuccessful archives and `all` for every source archive. Omit
+`policy.threads` to follow the server limit. Lossy mode requires an
+explicit choice and uses the same protections as a manual run.
+
+The server checks on startup and every 15 seconds. A run can start
+within 60 seconds of its scheduled time. It skips occurrences while the
+library is paused or work is queued or running, and never replays a backlog.
+An unavailable or replaced source directory pauses scheduling with an
+error. Verify the mounted directory before saving the schedule again.
+
 ## Moving an existing library
 
 Each queued job records the source path, device and directory inode. If

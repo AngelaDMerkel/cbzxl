@@ -15,6 +15,7 @@ The browser bundle has no runtime dependencies.
 | `archive.ts` | ZIP paths, resource limits, CRC checks, reconstruction and byte verification. |
 | `codec.ts` | Supported format adapters, bounded child processes, lossless/colour verification. |
 | `worker.ts` | Discovery, policy enforcement, cancellation and orchestration. |
+| `schedule.ts` | Calculate recurring run times and enqueue due work with its saved library identity. |
 | `transfers.ts` | Durable filesystem publication and interrupted-transfer recovery. |
 | `http.ts`, `cli.ts` | Validated API, static assets, authentication, lifecycle. |
 | `migrate.ts`, `migration-cli.ts` | Legacy schema adapters and one-shot migration. |
@@ -115,6 +116,7 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `GET /api/overview` | Current/previous run, queue length and library totals. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
 | `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
+| `GET /api/schedule`, `PUT /api/schedule` | Read or replace the active library's [recurring schedule](configuration.md#scheduling-runs). Both return `{schedule, nextRun, error}`. |
 | `POST /api/runs` | Enqueue `{policy:{mode,effort,distance,threads?},scope,archiveId?}`. Defaults to lossless changed-source processing. |
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
