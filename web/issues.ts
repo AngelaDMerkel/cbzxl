@@ -15,7 +15,7 @@ export interface Issue {
   created_at: string;
 }
 
-type Item = Issue & SelectableIssue & { pendingRetry: boolean };
+type Item = Issue & SelectableIssue & { pendingRetry: boolean; pendingTransfer: boolean };
 type State = "needs_review" | "reviewed";
 type Decision = "retry" | "review" | "reopen";
 interface Page {
@@ -31,6 +31,11 @@ interface Result {
   queued: number;
   updated: number;
   skipped: number;
+}
+interface QueueState {
+  current: { id: string } | null;
+  previous: { id: string } | null;
+  queued: number;
 }
 interface Actions {
   api: <T>(path: string, method?: string, body?: unknown) => Promise<T>;
@@ -58,6 +63,7 @@ function cause(kind: string) {
 
 function status(item: Item) {
   if (item.state === "reviewed") return "Reviewed";
+  if (item.pendingTransfer) return "Transfer conflict";
   if (item.pendingRetry) return "Queued";
   if (item.location === "quarantine") return "Quarantined";
   if (item.offline) return "Offline";
@@ -89,7 +95,9 @@ export function bindIssues(actions: Actions) {
   let kind = "";
   let offset = 0;
   let page: Page;
-  let decision: Decision | null = null;
+  let decision: { action: Decision; target: IssueSelection; origin: HTMLElement } | null = null;
+  let queueKey = "";
+  let refreshNeeded = false;
 
   function feedback(message: string, runId?: string | null) {
     result.textContent = message;
@@ -124,8 +132,7 @@ export function bindIssues(actions: Actions) {
     get("batch-actions").hidden = !page.total || !!decision;
   }
 
-  function renderItem(item: Item) {
-    const row = clone("issue-row-template");
+  function renderItem(item: Item, row = clone("issue-row-template")) {
     const path = item.path ?? "Imported history";
     const box = row.querySelector("input")!;
     box.dataset.issueId = String(item.id);
@@ -146,8 +153,8 @@ export function bindIssues(actions: Actions) {
     tag.textContent = status(item);
     for (const control of [box, expand])
       control.setAttribute("aria-describedby", reason.id + " " + tag.id);
-    if (item.retryable) tag.classList.add("can-retry");
-    if (item.location === "quarantine" && item.state === "needs_review") tag.classList.add("quarantined");
+    tag.classList.toggle("can-retry", item.retryable);
+    tag.classList.toggle("quarantined", item.location === "quarantine" && item.state === "needs_review");
     const detail = row.querySelector<HTMLElement>(".issue-detail")!;
     detail.id = "issue-detail-" + item.id;
     expand.setAttribute("aria-controls", detail.id);
@@ -157,34 +164,46 @@ export function bindIssues(actions: Actions) {
     };
     detail.querySelector(".issue-message")!.textContent = item.message;
     detail.querySelector(".meta")!.textContent = actions.date(item.created_at) + " · " + actions.summary(item);
-    if (item.note) {
-      const previous = detail.querySelector<HTMLElement>(".issue-note")!;
-      previous.hidden = false;
-      previous.textContent = "Latest note · " + item.note;
-    }
+    const previous = detail.querySelector<HTMLElement>(".issue-note")!;
+    previous.hidden = !item.note;
+    previous.textContent = item.note ? "Latest note · " + item.note : "";
     detail.querySelector("button")!.onclick = () => void actions.action(() => actions.review(String(item.id)));
     return row;
   }
 
-  function render() {
+  function render(previous?: Page) {
     get("issue-library").textContent = actions.library()?.name ?? "Library";
     for (const key of ["needs_review", "reviewed"] as const) {
       const tab = button(key === "needs_review" ? "issues-open" : "issues-reviewed");
       tab.setAttribute("aria-pressed", String(state === key));
       tab.querySelector("span")!.textContent = number(page.counts[key]);
     }
-    filter.replaceChildren(new Option("All causes", ""));
-    for (const row of page.kinds)
-      filter.add(new Option(cause(row.kind) + " (" + number(row.count) + ")", row.kind));
-    if (kind && !page.kinds.some((row) => row.kind === kind))
-      filter.add(new Option(cause(kind) + " (0)", kind));
-    filter.value = kind;
+    if (!previous || JSON.stringify(previous.kinds) !== JSON.stringify(page.kinds)) {
+      filter.replaceChildren(new Option("All causes", ""));
+      for (const row of page.kinds)
+        filter.add(new Option(cause(row.kind) + " (" + number(row.count) + ")", row.kind));
+      if (kind && !page.kinds.some((row) => row.kind === kind))
+        filter.add(new Option(cause(kind) + " (0)", kind));
+      filter.value = kind;
+    }
     panel.querySelector<HTMLElement>(".issue-picker")!.hidden = !page.total;
     get("issue-count").textContent = "Select all " + number(page.total);
     get("issue-eligible").textContent = state === "reviewed" ? "Review history" :
       !actions.library()?.enabled ? "Library paused" : number(page.retryable) + " eligible for retry";
     const rows = get("issue-rows");
-    rows.replaceChildren(...page.items.map(renderItem));
+    // A retry can change only the count, a tag or a message. Keep surviving
+    // controls mounted so focus and expanded details stay on the same issue.
+    const existing = new Map(previous?.items.map((item, i) =>
+      [item.id, { item, row: rows.children[i] as HTMLElement }] as const));
+    if (!existing.size) rows.replaceChildren();
+    for (const [id, { row }] of existing)
+      if (!page.items.some((item) => item.id === id)) row.remove();
+    for (const [i, item] of page.items.entries()) {
+      const old = existing.get(item.id);
+      const row = old && JSON.stringify(item) === JSON.stringify(old.item)
+        ? old.row : renderItem(item, old?.row);
+      if (rows.children[i] !== row) rows.insertBefore(row, rows.children[i] ?? null);
+    }
     if (!page.total) {
       const empty = document.createElement("p");
       empty.className = "empty";
@@ -201,29 +220,32 @@ export function bindIssues(actions: Actions) {
     updateSelection();
   }
 
-  function readPage(nextState: State, nextKind: string, nextOffset: number) {
+  async function readPage(nextState: State, nextKind: string, nextOffset: number) {
     const params = new URLSearchParams({
       state: nextState, limit: String(pageSize), offset: String(nextOffset),
     });
     if (nextKind) params.set("kind", nextKind);
-    return actions.api<Page>("issues?" + params);
+    let data = await actions.api<Page>("issues?" + params);
+    if (nextOffset && !data.items.length) {
+      // The previous page may have disappeared after a review or a concurrent edit.
+      nextOffset = 0;
+      params.set("offset", "0");
+      data = await actions.api<Page>("issues?" + params);
+    }
+    return { data, offset: nextOffset };
   }
 
   // Filters and selection live together. Never apply an old selection to
   // a different result set, even when the user is only changing pages.
   async function load(nextState = state, nextKind = kind, nextOffset = offset, reset = false) {
-    let data = await readPage(nextState, nextKind, nextOffset);
-    if (nextOffset && !data.items.length) {
-      // The previous page may have disappeared after a review or a concurrent edit.
-      nextOffset = 0;
-      data = await readPage(nextState, nextKind, nextOffset);
-    }
-    const stale = !reset && page && page.version !== data.version && selection.counts(page).selected > 0;
+    const { data, offset: loadedOffset } = await readPage(nextState, nextKind, nextOffset);
+    const stale = !reset && page && page.version !== data.version &&
+      (!!decision || selection.counts(page).selected > 0);
     if (reset || page?.version !== data.version) selection.selectAll(false);
     page = data;
     state = nextState;
     kind = nextKind;
-    offset = nextOffset;
+    offset = loadedOffset;
     endDecision();
     render();
     feedback(stale ? "The issue selection changed. Select the items again." : "");
@@ -267,12 +289,12 @@ export function bindIssues(actions: Actions) {
     get("issue-browse").inert = false;
   }
 
-  function beginDecision(next: Decision) {
-    const { selected, retryable } = selection.counts(page);
+  function beginDecision(next: Decision, target = selection, origin: HTMLElement = next === "retry" ? retry : review) {
+    const { selected, retryable } = target.counts(page);
     const retrying = next === "retry";
     const reopening = next === "reopen";
     const skipped = selected - retryable;
-    decision = next;
+    decision = { action: next, target, origin };
     feedback("");
     get("issue-browse").inert = true;
     get("batch-actions").hidden = true;
@@ -297,19 +319,20 @@ export function bindIssues(actions: Actions) {
   review.onclick = () => beginDecision(state === "reviewed" ? "reopen" : "review");
   note.oninput = () => { apply.disabled = !note.value.trim(); };
   button("batch-cancel").onclick = () => {
-    const previous = decision === "retry" ? retry : review;
+    const previous = decision?.origin;
     endDecision();
     updateSelection();
-    previous.focus();
+    previous?.focus();
   };
 
   confirm.onsubmit = (event) => {
     event.preventDefault();
-    const action = decision;
-    if (!action || (action !== "retry" && !note.value.trim())) return;
+    if (!decision) return;
+    const { action, target } = decision;
+    if (action !== "retry" && !note.value.trim()) return;
     void actions.action(async () => {
       const body = {
-        action, state, version: page.version, ...selection.payload(),
+        action, state, version: page.version, ...target.payload(),
         ...(kind ? { kind } : {}),
         ...(action === "retry" ? {} : { note: note.value.trim() }),
       };
@@ -326,6 +349,7 @@ export function bindIssues(actions: Actions) {
           }
           throw error;
         }
+        if (response.id) refreshNeeded = true;
         const message = action === "retry"
           ? plural(response.queued, "archive") + " queued for lossless retry. " +
             (response.skipped ? number(response.skipped) + " skipped. " : "") + "Review items remain open."
@@ -352,9 +376,9 @@ export function bindIssues(actions: Actions) {
   };
 
   // Never replace a user's selection or shared note during a background poll.
-  function watchingRetry() {
+  function canRefresh() {
     return panel.closest("dialog")?.open && !panel.inert && !decision &&
-      !selection.counts(page).selected && page.items.some((item) => item.pendingRetry);
+      !selection.counts(page).selected;
   }
   return {
     async open(reset = false) {
@@ -362,13 +386,22 @@ export function bindIssues(actions: Actions) {
       else await load();
       actions.showDialog("Needs attention", panel);
     },
-    async refreshRetries() {
-      if (!watchingRetry()) return;
-      const current = page;
+    async refreshRetries({ current, previous, queued }: QueueState) {
+      // The eligible total and version cover other pages too. The last
+      // finished run catches retries that start and finish between polls.
+      const key = JSON.stringify([current?.id, previous?.id, queued, actions.library()?.enabled]);
+      if (key !== queueKey) {
+        queueKey = key;
+        refreshNeeded = !!panel.closest("dialog")?.open;
+      }
+      if (!refreshNeeded || !canRefresh()) return;
+      const before = page;
       const fresh = await readPage(state, kind, offset);
-      if (current !== page || !watchingRetry()) return;
-      page = fresh;
-      render();
+      if (before !== page || !canRefresh()) return;
+      refreshNeeded = false;
+      page = fresh.data;
+      offset = fresh.offset;
+      render(before);
     },
     canRetry(issue: Issue) {
       return issue.state === "needs_review" && actions.library()?.enabled &&
@@ -377,11 +410,10 @@ export function bindIssues(actions: Actions) {
     retryOne(id: number) {
       const item = page.items.find((row) => row.id === id);
       if (!item?.retryable || !actions.library()?.enabled) return;
-      selection.selectAll(false);
-      selection.select(item, true);
-      updateSelection();
+      const single = new IssueSelection();
+      single.select(item, true);
       actions.showDialog("Needs attention", panel);
-      beginDecision("retry");
+      beginDecision("retry", single, get("issue-detail-" + id).querySelector("button")!);
     },
   };
 }

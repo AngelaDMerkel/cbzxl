@@ -363,8 +363,7 @@ async function refresh() {
 async function poll() {
   try {
     await refresh();
-    if (!busy && !overview?.current && !overview?.queued)
-      await issues.refreshRetries();
+    if (!busy && overview) await issues.refreshRetries(overview);
   } catch (error) {
     online = false;
     $<HTMLButtonElement>("run-button").disabled = true;

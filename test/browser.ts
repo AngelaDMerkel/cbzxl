@@ -355,6 +355,16 @@ test("batch review, reopening and lossless retries respect selection across page
     await page.getByLabel("Previous page", { exact: true }).click();
     assert.ok(await box(7).isChecked());
     assert.ok(await page.locator("#dialog").evaluate((d) => d.scrollWidth <= d.clientWidth));
+
+    // Trying a single retry must leave the unsubmitted all-except selection alone.
+    await page.getByRole("button", { name: "6.cbz", exact: true }).click();
+    const origin = page.getByRole("button", { name: "Review item", exact: true });
+    await origin.click();
+    await page.getByRole("button", { name: "Retry losslessly", exact: true }).click();
+    await page.getByText("Retry 1 archive losslessly?", { exact: true }).waitFor();
+    await page.locator("#batch-cancel").click();
+    assert.ok(await origin.evaluate((button) => document.activeElement === button));
+    assert.equal(await page.locator("#batch-selected").innerText(), "6 selected");
     await review.click();
     await page.locator("#batch-cancel").click();
     assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()?.n, 0);
@@ -400,7 +410,7 @@ test("batch review, reopening and lossless retries respect selection across page
     await page.getByText("Retry 1 archive losslessly?", { exact: true }).waitFor();
     await page.locator("#batch-cancel").click();
     assert.equal(db.prepare("SELECT count(*) n FROM runs").get()?.n, 0);
-    await box(2).uncheck();
+    assert.equal(await box(2).isChecked(), false);
 
     // An already optimized archive cannot be retried, even in a mixed selection.
     await box(7).check();
@@ -421,6 +431,61 @@ test("batch review, reopening and lossless retries respect selection across page
     await page.getByRole("button", { name: "Review item", exact: true }).click();
     await page.locator("#review-form").waitFor();
     assert.equal(await page.getByRole("button", { name: "Retry losslessly" }).count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("off-page retries refresh eligibility without disturbing a review draft", async (t) => {
+  const { db, library, connect } = await fixture(t);
+  const archive = db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,fingerprint,created_at,updated_at)
+      VALUES(?,?,?,?,?,'','')
+  `);
+  for (let id = 1; id <= 6; id++) {
+    archive.run(String(id), library.id, id + ".cbz", id === 1 ? "failed" : "optimized", "a".repeat(64));
+    addIssue(db, String(id), id === 6 ? "transfer_conflict" : "processing_failed", "Check the original");
+  }
+  // The output was recorded but the original still needs transfer cleanup.
+  db.exec(`
+    INSERT INTO transfers(id,archive_id,source_path,target_path,temporary_path,
+      source_hash,target_hash,kind,state,payload_json,created_at)
+      VALUES('cleanup','6','src','dest','tmp','old','new','source','committed','{}','');
+  `);
+  db.prepare(`
+    INSERT INTO runs(id,library_id,source,status,policy_json,scope,archive_id,queued_at)
+      VALUES('offpage',?,'manual','running','{}','retry','1',?)
+  `).run(library.id, now());
+  db.exec(`
+    INSERT INTO retry_targets(run_id,archive_id,location,path,fingerprint)
+      SELECT 'offpage',id,location,path,fingerprint FROM archives WHERE id='1'
+  `);
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    await page.locator("#attention-button").click();
+    await page.getByText("0 eligible for retry", { exact: true }).waitFor();
+    assert.equal(await page.locator("#issue-status-6").innerText(), "Transfer conflict");
+    assert.equal(await page.locator('[data-issue-id="1"]').count(), 0);
+    await page.locator('[data-issue-id="5"]').check();
+    await page.locator("#batch-review").click();
+    const note = page.locator("[name=batchNote]");
+    await note.fill("Keep this note through polling");
+    const observed = page.waitForResponse((r) => r.url().endsWith("/api/overview"));
+    db.exec("UPDATE runs SET status='partial',finished_at='2026' WHERE id='offpage'");
+    await observed;
+    assert.equal(await note.inputValue(), "Keep this note through polling");
+    await page.locator("#batch-cancel").click();
+    assert.ok(await page.locator('[data-issue-id="5"]').isChecked());
+    await page.locator('[data-issue-id="5"]').uncheck();
+    const row = page.getByRole("button", { name: "6.cbz", exact: true });
+    await row.click();
+    await page.getByText("1 eligible for retry", { exact: true }).waitFor();
+    assert.equal(await row.getAttribute("aria-expanded"), "true");
+    assert.ok(await row.evaluate((element) => document.activeElement === element));
+    await page.locator("#issue-all").check();
+    await page.getByText("Retry 1 losslessly", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
