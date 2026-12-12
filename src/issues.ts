@@ -87,6 +87,7 @@ export function reviewIssues(
 // and the worker's final eligibility check after earlier jobs have drained.
 export const failedArchive = `
   a.status IN ('failed','deferred','blocked')
+  AND length(a.fingerprint)=64 AND a.fingerprint NOT GLOB '*[^0-9a-f]*'
   AND (a.location='source' OR (?=1 AND a.location='converted'))
   AND a.id NOT IN (SELECT archive_id FROM transfers)
 `;

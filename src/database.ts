@@ -105,6 +105,12 @@ export function openDatabase(path: string): DatabaseSync {
         fingerprint TEXT,
         PRIMARY KEY(run_id,archive_id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS protected_fingerprints(
+        library_id TEXT NOT NULL REFERENCES libraries(id),
+        fingerprint TEXT NOT NULL,
+        lossy_state TEXT NOT NULL CHECK(lossy_state IN ('lossy','unknown')),
+        PRIMARY KEY(library_id,fingerprint)
+      ) STRICT;
       CREATE TRIGGER IF NOT EXISTS issue_edits AFTER UPDATE ON issues BEGIN
         INSERT INTO meta(key,value) VALUES('issue_edits:'||NEW.kind,1)
         ON CONFLICT(key) DO UPDATE SET value=value+1;

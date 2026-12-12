@@ -169,9 +169,11 @@ export function inheritedProtection(
   const sameContent = db
     .prepare(
       "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? " +
-        "AND lossy_state IN ('lossy','unknown') ORDER BY lossy_state LIMIT 1",
+        "AND lossy_state IN ('lossy','unknown') UNION ALL " +
+        "SELECT lossy_state FROM protected_fingerprints WHERE fingerprint=? AND library_id=? " +
+        "ORDER BY lossy_state LIMIT 1",
     )
-    .get(hash, library);
+    .get(hash, library, hash, library);
   if (
     sameContent?.lossy_state === "lossy" ||
     samePath.some((row) => row["lossy_state"] === "lossy")
@@ -195,11 +197,24 @@ export function reconcileProtection(db: DatabaseSync, library: string, targets?:
       (targets ? "AND a.id IN (SELECT value FROM json_each(?)) " : "") +
       "AND a.lossy_state<>'lossy' AND a.lossy_state<>? " +
       "AND a.fingerprint IN (SELECT fingerprint FROM archives " +
-      "WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state=?)",
+      "WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state=? " +
+      "UNION ALL SELECT fingerprint FROM protected_fingerprints WHERE library_id=? AND lossy_state=?)",
   );
   const selection = targets ? [json(targets)] : [];
   for (const protection of ["lossy", "unknown"] as const) {
-    update.run(protection, now(), library, ...selection, protection, library, protection);
+    update.run(protection, now(), library, ...selection, protection, library, protection, library, protection);
+  }
+  if (targets) {
+    // A targeted retry cannot discover every copy. Retain the strongest
+    // evidence for its old bytes before publication changes the fingerprint.
+    db.prepare(`
+      INSERT INTO protected_fingerprints(library_id,fingerprint,lossy_state)
+      SELECT library_id,fingerprint,lossy_state FROM archives
+      WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state IN ('lossy','unknown')
+        AND id IN (SELECT value FROM json_each(?))
+      ON CONFLICT(library_id,fingerprint) DO UPDATE SET lossy_state='lossy'
+      WHERE excluded.lossy_state='lossy'
+    `).run(library, selection[0]!);
   }
 }
 export function addIssue(

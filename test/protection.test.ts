@@ -32,6 +32,25 @@ test("matching history stays library-specific and lossy evidence wins across dup
   assert.equal(state.get("b2")?.lossy_state, "unprocessed");
 });
 
+test("a targeted retry preserves protection for undiscovered and cached copies", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  db.exec(`
+    INSERT INTO libraries(id,name,root_path) VALUES ('a','A','/a'),('b','B','/b');
+    INSERT INTO archives(id,library_id,path,fingerprint,lossy_state,created_at,updated_at)
+      VALUES ('target','a','target.cbz','x','lossy','',''),
+             ('cached','a','cached.cbz','x','unprocessed','',''),
+             ('other','a','other.cbz','y','unknown','','');
+  `);
+  reconcileProtection(db, "a", ["target", "other"]);
+  db.exec("UPDATE archives SET fingerprint=id WHERE id IN ('target','other')");
+  assert.equal(inheritedProtection(db, "a", "new.cbz", "x"), "lossy");
+  assert.equal(inheritedProtection(db, "a", "new.cbz", "y"), "unknown");
+  assert.equal(inheritedProtection(db, "b", "new.cbz", "x"), "unprocessed");
+  reconcileProtection(db, "a");
+  assert.equal(db.prepare("SELECT lossy_state FROM archives WHERE id='cached'").get()?.lossy_state, "lossy");
+});
+
 test("fresh duplicates preserve eligibility while path replacements stay conservative", () => {
   const db = openDatabase(":memory:");
   try {

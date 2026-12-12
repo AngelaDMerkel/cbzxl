@@ -216,7 +216,10 @@ test("retry selection counts unique failures and never widens the requested scop
       index === 8 ? "quarantine" : index === 9 ? "converted" : "source");
     issue.run(id);
   }
+  db.prepare("UPDATE archives SET fingerprint=?").run("a".repeat(64));
+  archive.run("unverified", library.id, "unknown.cbz", "deferred", "source");
   issue.run("1"); // The same archive has two open issues.
+  issue.run("unverified");
   const list = async () => (await request("GET", "/api/issues")).data as {
     items: { id: number; retryable: boolean }[]; retryable: number; version: string;
   };
