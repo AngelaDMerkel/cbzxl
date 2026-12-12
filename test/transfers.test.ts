@@ -295,6 +295,78 @@ for (const suffix of [".tmp", "/original"]) {
   });
 }
 
+test("routed recovery leaves a new edition alone after the original was held", async (t) => {
+  const { config, db, source, target, book, run } = await fixture(t, true);
+  const original = await book(source);
+  db.exec(
+    "CREATE TRIGGER fail_result BEFORE INSERT ON results " +
+    "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
+  );
+  assert.equal((await run()).status, "interrupted");
+  db.exec("DROP TRIGGER fail_result");
+  const row = db.prepare("SELECT * FROM transfers").get()!;
+  const held = join(JSON.parse(String(row.payload_json)).holding.path, "original");
+  assert.equal(await hashFile(held), original);
+  const arriving = await book(source, "New edition");
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(await hashFile(source), arriving);
+  assert.equal(await hashFile(target), row.target_hash);
+  assert.equal(await exists(held), false);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+  assert.equal(db.prepare("SELECT optimized FROM runs").get()!.optimized, 1);
+});
+
+test("a converted file removed after discovery releases only its stale archive record", async (t) => {
+  const { config, db, source, target, book, run } = await fixture(t, true);
+  await book(source);
+  assert.equal((await run()).optimized, 1);
+  const first = db.prepare("SELECT id FROM archives WHERE location='converted'").get()!.id!;
+  await book(source, "New edition");
+  let removed = false;
+  const next = await duringOpen(async (path) => {
+    if (removed || path !== source ||
+        !db.prepare("SELECT 1 FROM runs WHERE status='running' AND found>0").get()) return;
+    await fs.unlink(target);
+    removed = true;
+  }, run);
+  assert.ok(removed);
+  assert.equal(next.status, "succeeded");
+  assert.equal(next.optimized, 1);
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status, "missing");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results WHERE outcome='optimized'").get()!.n, 2);
+  const active = db.prepare(
+    "SELECT id,fingerprint FROM archives WHERE location='converted' AND status='optimized'",
+  ).get()!;
+  assert.notEqual(active.id, first);
+  assert.equal(await hashFile(target), active.fingerprint);
+});
+
+test("recovery keeps an earlier generation reserved by a pending transfer", async (t) => {
+  const { config, db, source, target, book, run } = await fixture(t, true);
+  const original = await book(source);
+  await duringOpen(async (path, handle) => {
+    if (path === target) handle.sync = async () => { throw new Error("Interrupted"); };
+  }, run);
+  db.exec(`
+    INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at)
+      SELECT 'old',library_id,path,'converted','optimized',created_at,updated_at FROM archives;
+    INSERT INTO transfers(id,archive_id,source_path,target_path,temporary_path,
+                          source_hash,target_hash,kind,state,payload_json,created_at)
+      SELECT 'other','old','/offline/book.cbz','/offline/book.cbz','/offline/.cbzxl-other.tmp',
+             source_hash,target_hash,kind,'blocked',payload_json,created_at FROM transfers;
+  `);
+  assert.ok((await recoverTransfers(db, config)).has(source));
+  assert.equal(await hashFile(source), original);
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "optimized");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 0);
+  db.exec("DELETE FROM transfers WHERE id='other'");
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "missing");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+});
+
 test("an unsupported hard link fails while the in-place source is still visible", async (t) => {
   const { source, book, run } = await fixture(t);
   const original = await book(source);

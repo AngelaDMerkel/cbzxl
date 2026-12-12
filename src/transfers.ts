@@ -188,7 +188,11 @@ async function holdSource(
     );
   }
   const original = (await originalPath(transfer, payload))!;
-  const moving = await exists(source);
+  // After an interrupted routed move, the source name may already belong
+  // to another edition. Verify the held copy below without touching that name.
+  // In-place transfers can instead have a staging link in the holding slot.
+  const alreadyHeld = published && (await exists(original));
+  const moving = !alreadyHeld && (await exists(source));
   if (moving) {
     await unchanged(source, payload.sourceIdentity, transfer.source_hash);
     const occupied = (await fs.readdir(dirname(original))).length > 0;
@@ -314,16 +318,22 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
 }
 
 function markPublished(db: DatabaseSync, transfer: Transfer, payload: Journal) {
-  // Only a verified target proves an older quarantine record is stale.
-  // Keep that generation and its issues, but release the active path before
-  // removing the source. Older interrupted transfers also pass through here.
+  // A verified routed target can supersede an earlier generation removed
+  // after discovery. Preserve the old history and respect pending transfers.
   transaction(db, () => {
-    if (payload.update.location === "quarantine") {
-      db.prepare(
-        "UPDATE archives SET status='missing',updated_at=? " +
-        "WHERE location='quarantine' AND status<>'missing' AND id<>? " +
-        "AND (library_id,path)=(SELECT library_id,path FROM archives WHERE id=?)",
-      ).run(now(), transfer.archive_id, transfer.archive_id);
+    if (transfer.source_path !== transfer.target_path) {
+      const previous = db.prepare(`
+        SELECT id FROM archives WHERE location=? AND status<>'missing' AND id<>?
+        AND (library_id,path)=(SELECT library_id,path FROM archives WHERE id=?)
+      `).get(payload.update.location, transfer.archive_id, transfer.archive_id);
+      if (db.prepare(`
+        SELECT 1 FROM transfers WHERE id<>?
+        AND (source_path=? OR target_path=? OR archive_id=?)
+      `).get(transfer.id, transfer.target_path, transfer.target_path, previous?.id ?? null))
+        throw new Error("Destination is reserved by another transfer");
+      if (previous)
+        db.prepare("UPDATE archives SET status='missing',updated_at=? WHERE id=?")
+          .run(now(), previous.id!);
     }
     db.prepare("UPDATE transfers SET state='published' WHERE id=?").run(
       transfer.id,
