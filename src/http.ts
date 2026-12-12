@@ -296,6 +296,9 @@ export function applicationServer(
       }
       if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
         if (method === "PUT") {
+          // Check after reading the full body, with no await before the write.
+          if (input.version !== undefined && input.version !== getSchedule(db, library).version)
+            throw new HttpError(409, "The saved schedule changed. Reload it before saving again.");
           // A reduced CPU_LIMIT must not prevent turning off an old schedule.
           const policy = runPolicy(input.policy, input.enabled === false ? 64 : config.threads);
           saveSchedule(db, library, input, policy);

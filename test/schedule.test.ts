@@ -44,8 +44,10 @@ test("weekday times use the library's requested zone and skip missing or repeate
 
 test("schedule and queue cursor survive restarts without duplicates or cadence drift", (t) => {
   const { db, root, library, database } = fixture(t);
-  assert.deepEqual(getSchedule(db, library), { schedule: null, nextRun: null, error: null });
+  assert.deepEqual(getSchedule(db, library), { version: null, schedule: null, nextRun: null, error: null });
   saveSchedule(db, library, every, policy, started);
+  const { version } = getSchedule(db, library);
+  assert.ok(version);
   assert.equal(checkSchedule(db, root, started + hour), false);
   db.close();
 
@@ -54,7 +56,7 @@ test("schedule and queue cursor survive restarts without duplicates or cadence d
     const due = started + 2 * hour;
     assert.equal(checkSchedule(reopened, root, due + 10_000), true);
     assert.deepEqual(getSchedule(reopened, library), {
-      schedule: { ...every, policy }, nextRun: new Date(due + 2 * hour).toISOString(), error: null,
+      version, schedule: { ...every, policy }, nextRun: new Date(due + 2 * hour).toISOString(), error: null,
     });
     const run = nextRun(reopened, root)!;
     assert.deepEqual(JSON.parse(run.policy_json), policy);

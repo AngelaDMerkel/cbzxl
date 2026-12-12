@@ -1,9 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
 import { setting, setSetting, transaction } from "./database.ts";
 import { activeLibrary, directoryIdentity, enqueue } from "./library.ts";
 import type { Library } from "./library.ts";
-
 import { nextOccurrence, type Recurrence } from "./recurrence.ts";
 
 export type Schedule = Recurrence & {
@@ -12,6 +12,9 @@ export type Schedule = Recurrence & {
   policy: Policy;
 };
 interface Stored {
+  // Older schedules have no version. A new save changes this token, but
+  // advancing the next occurrence does not invalidate an operator's draft.
+  version?: string;
   schedule: Schedule;
   root: string;
   identity: string | null;
@@ -49,6 +52,7 @@ const key = (library: Library) => "schedule:" + library.id;
 export function getSchedule(db: DatabaseSync, library: Library) {
   const stored = setting<Stored | null>(db, key(library), null);
   return {
+    version: stored ? stored.version ?? "unversioned" : null,
     schedule: stored?.schedule ?? null,
     nextRun: library.enabled && stored?.next != null ? new Date(stored.next).toISOString() : null,
     error: stored?.error ?? null,
@@ -67,6 +71,7 @@ export function saveSchedule(
   if (scope !== "changed" && scope !== "all") throw new Error("scope must be changed or all");
   const schedule: Schedule = { ...recurrence(input), enabled, scope, policy };
   const stored: Stored = {
+    version: randomUUID(),
     schedule,
     root: library.root_path,
     identity: enabled ? directoryIdentity(library.root_path) : null,
@@ -102,6 +107,7 @@ export function checkSchedule(db: DatabaseSync, root: string, at = Date.now()): 
     // Unavailable or no longer a canonical directory.
   }
   if (stored.root !== library.root_path || !identity || identity !== current) {
+    stored.version = randomUUID();
     stored.next = null;
     stored.error = "Source directory changed or is unavailable. Verify the library and save the schedule again.";
     setSetting(db, key(library), stored);

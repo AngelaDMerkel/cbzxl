@@ -556,6 +556,31 @@ test("scratch preflight requires a writable directory and leaves no probe", asyn
   }
 });
 
+test("a delayed schedule save cannot overwrite a newer decision", async (t) => {
+  const { request } = fixture(t);
+  const input = {
+    kind: "interval", hours: 6, scope: "all", enabled: true, version: null,
+    policy: { mode: "lossy", distance: 0.7 },
+  };
+  const saved = await request("PUT", "/api/schedule", input);
+  assert.equal(saved.status, 200);
+  const { version } = saved.data as { version: string };
+  assert.ok(version);
+  assert.equal((await request("PUT", "/api/schedule", input)).status, 409);
+  const stale = await request("PUT", "/api/schedule", { ...input, version, hours: 2 }, async () => {
+    const disabled = await request("PUT", "/api/schedule", { ...input, version, enabled: false });
+    assert.equal(disabled.status, 200);
+  });
+  assert.equal(stale.status, 409);
+  const current = (await request("GET", "/api/schedule")).data as {
+    schedule: { enabled: boolean; hours: number }; version: string; nextRun: string | null;
+  };
+  assert.notEqual(current.version, version);
+  assert.equal(current.schedule.enabled, false);
+  assert.equal(current.schedule.hours, 6);
+  assert.equal(current.nextRun, null);
+});
+
 test("a previous thread limit can be retained when disabling a schedule after a CPU limit change", async (t) => {
   const { request, config } = fixture(t, { CPU_LIMIT: "4" });
   const schedule = {
@@ -581,7 +606,7 @@ test("the schedule endpoint validates policies and saves one opt-in schedule per
   const put = (body: object, extra = {}) =>
     request("PUT", "/api/schedule", body, undefined, { ...auth, ...extra });
   assert.equal((await request("GET", "/api/schedule")).status, 401);
-  assert.deepEqual((await get()).data, { schedule: null, nextRun: null, error: null });
+  assert.deepEqual((await get()).data, { version: null, schedule: null, nextRun: null, error: null });
   const schedule = {
     kind: "weekly", enabled: true, days: [0, 5], time: "23:00", timeZone: "Europe/London",
     scope: "changed", policy: { mode: "lossless" },
@@ -590,11 +615,11 @@ test("the schedule endpoint validates policies and saves one opt-in schedule per
   assert.equal((await put(schedule, { origin: "https://other.example" })).status, 403);
   const saved = await put(schedule);
   assert.equal(saved.status, 200);
-  const { nextRun } = saved.data as { nextRun: string };
+  const { nextRun, version } = saved.data as { nextRun: string; version: string };
   assert.equal(nextRun, "2026-07-03T22:00:00.000Z");
   assert.deepEqual(saved.data, {
     schedule: { ...schedule, policy: { mode: "lossless", effort: 6, distance: 0 } },
-    nextRun, error: null,
+    version, nextRun, error: null,
   });
   for (const bad of [
     { kind: "unknown" }, { enabled: "true" }, { scope: "other" },
@@ -611,8 +636,10 @@ test("the schedule endpoint validates policies and saves one opt-in schedule per
   };
   assert.equal((await put(interval)).status, 200);
   assert.deepEqual(((await get()).data as { schedule: unknown }).schedule, interval);
-  assert.deepEqual((await put({ ...interval, enabled: false })).data, {
-    schedule: { ...interval, enabled: false }, nextRun: null, error: null,
+  const disabled = (await put({ ...interval, enabled: false })).data as { version: string };
+  assert.notEqual(disabled.version, version);
+  assert.deepEqual(disabled, {
+    version: disabled.version, schedule: { ...interval, enabled: false }, nextRun: null, error: null,
   });
   assert.equal(wake.mock.callCount(), 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM runs").get()!.n, 0);
