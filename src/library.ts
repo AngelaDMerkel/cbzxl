@@ -375,7 +375,10 @@ export function totals(db: DatabaseSync, library: string) {
   const saved = Number(
     db
       .prepare(
-        "SELECT coalesce(sum(r.bytes_saved),0) AS saved FROM results r JOIN runs j ON j.id=r.run_id WHERE j.library_id=? AND j.source<>'import' AND r.outcome='optimized'",
+        `SELECT coalesce(sum(bytes_saved),0) AS saved FROM results
+         WHERE outcome='optimized' AND run_id IN (
+           SELECT id FROM runs WHERE library_id=? AND source<>'import'
+         )`,
       )
       .get(library)!["saved"],
   );

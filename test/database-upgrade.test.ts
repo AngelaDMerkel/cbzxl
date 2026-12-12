@@ -40,6 +40,7 @@ test("upgrade interrupts unverifiable work, retains the prior root and indexes h
         ["archives", "archive_protection"],
         ["issues", "issue_archive"],
         ["results", "results_history_path"],
+        ["results", "results_saved"],
       ] as const) {
         assert.ok(db.prepare("SELECT 1 FROM pragma_index_list(?) WHERE name=?").get(table, index));
       }

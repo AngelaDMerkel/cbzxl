@@ -87,6 +87,8 @@ export function openDatabase(path: string): DatabaseSync {
       DROP INDEX IF EXISTS archive_fingerprint;
       CREATE INDEX IF NOT EXISTS issue_archive ON issues(archive_id,kind,state);
       CREATE INDEX IF NOT EXISTS results_history_path ON results(path,run_id);
+      CREATE INDEX IF NOT EXISTS results_saved ON results(run_id,bytes_saved)
+        WHERE outcome='optimized';
       CREATE TABLE IF NOT EXISTS review_events(
         id INTEGER PRIMARY KEY,
         issue_id INTEGER NOT NULL REFERENCES issues(id),
