@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { configFromEnv, prepareDirectories } from "../src/config.ts";
+import { openDatabase } from "../src/database.ts";
+import { applicationServer } from "../src/http.ts";
+import { activeLibrary } from "../src/library.ts";
+import { Worker } from "../src/worker.ts";
+
+// Deliver an optional settings mutation between two request body chunks.
+// Direct dispatch makes the race deterministic without opening a socket.
+function fixture(t: TestContext) {
+  const db = openDatabase(":memory:");
+  const config = configFromEnv({ SOURCE_DIR: "/synthetic-library" });
+  const library = activeLibrary(db, config.source);
+  const worker = new Worker(db, config, {
+    encoder: "unused", decoder: "unused", imagemagick: "unused",
+  });
+  t.after(async () => {
+    await worker.close();
+    db.close();
+  });
+  const wake = t.mock.method(worker, "wake", () => {});
+  const handler = applicationServer(db, config, worker).listeners("request")[0]!;
+  async function request(
+    method: string,
+    url: string,
+    body = {},
+    betweenChunks?: () => Promise<void>,
+    headers = {},
+  ) {
+    const input = JSON.stringify(body);
+    const req = {
+      method, url,
+      headers: {
+        host: "localhost:5000",
+        "content-type": "application/json",
+        "x-cbzxl-request": "1",
+        ...headers,
+      },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(input.slice(0, 1));
+        await betweenChunks?.();
+        yield Buffer.from(input.slice(1));
+      },
+    };
+    let status = 0, data;
+    const res = {
+      setHeader() {},
+      writeHead(value: number) { status = value; },
+      end(message: string) { data = JSON.parse(message); },
+    };
+    await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    return { status, data: data as unknown };
+  }
+  return { db, library, request, worker, wake, config };
+}
+
+test("a mid-request pause prevents enqueue and resume wakes pending work", async (t) => {
+  const { db, request, wake } = fixture(t);
+  const settings = { name: "Books", enabled: false, effort: 4 };
+  let paused = 0;
+  const run = await request("POST", "/api/runs", {}, async () => {
+    paused = (await request("PATCH", "/api/settings", settings)).status;
+  });
+  assert.equal(paused, 200);
+  assert.equal(run.status, 409);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM runs").get()!.n, 0);
+  assert.equal(wake.mock.callCount(), 0);
+  settings.enabled = true;
+  assert.equal((await request("PATCH", "/api/settings", settings)).status, 200);
+  assert.equal(wake.mock.callCount(), 1);
+});
+
+test("readiness distinguishes a stopped worker from a processing error", async (t) => {
+  const { worker, request } = fixture(t);
+  worker.error = "archive failed";
+  assert.equal((await request("GET", "/health")).status, 200);
+  worker.unavailable = true;
+  assert.deepEqual(await request("GET", "/health"), {
+    status: 503, data: { status: "unavailable" },
+  });
+  assert.equal((await request("GET", "/live")).status, 200);
+});
+
+test("disabled and offline converted storage prevent retries", async (t) => {
+  const { db, library, request, config } = fixture(t);
+  db.prepare(`
+    INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at)
+      VALUES('book',?,'test.cbz','converted','optimized','','')
+  `).run(library.id);
+  const retry = () => request("POST", "/api/runs", { archiveId: "book" });
+  assert.equal((await retry()).status, 409);
+  config.converted = "/synthetic-converted";
+  db.exec("UPDATE archives SET status='offline'");
+  assert.equal((await retry()).status, 409);
+  db.exec("UPDATE archives SET status='optimized'");
+  assert.equal((await retry()).status, 202);
+});
+
+test("trends select the newest measurement by time, breaking ties by id", async (t) => {
+  const { db, library, request } = fixture(t);
+  const day = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const insert = db.prepare(
+    "INSERT INTO snapshots(library_id,recorded_at,current_bytes) VALUES (?,?,?)",
+  );
+  insert.run(library.id, day + "T20:00:00.000Z", 200);
+  insert.run(library.id, day + "T20:00:00.000Z", 201);
+  insert.run(library.id, day + "T10:00:00.000Z", 100);
+  insert.run(library.id, new Date(Date.now() + 86400000).toISOString(), 300);
+  insert.run(library.id, new Date(Date.now() - 10 * 86400000).toISOString(), 50);
+  const response = await request("GET", "/api/trends?days=7");
+  assert.equal(response.status, 200);
+  const { points } = response.data as { points: { recorded_at: string; current_bytes: number }[] };
+  assert.deepEqual(points.map((p) => [p.recorded_at, p.current_bytes]), [
+    [day + "T20:00:00.000Z", 201],
+  ]);
+});
+
+test("scratch preflight requires a writable directory and leaves no probe", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cbzxl-check-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = configFromEnv({
+    SOURCE_DIR: join(dir, "source"),
+    SCRATCH_DIR: join(dir, "scratch"),
+  });
+  await mkdir(config.source);
+  await prepareDirectories(config);
+  assert.deepEqual(await readdir(config.scratch), []);
+  if (process.getuid?.() === 0 || process.platform === "win32") return;
+  await chmod(config.scratch, 0o500);
+  try {
+    await assert.rejects(prepareDirectories(config), { code: "EACCES" });
+  } finally {
+    await chmod(config.scratch, 0o700);
+  }
+});

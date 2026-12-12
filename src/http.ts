@@ -127,8 +127,13 @@ export function applicationServer(
       }
       const method = request.method ?? "GET",
         path = url.pathname;
+      if (method === "GET" && path === "/live") {
+        send(response, 200, { status: "alive" });
+        return;
+      }
       if (method === "GET" && path === "/health") {
-        send(response, 200, { status: "ready" });
+        if (worker.unavailable) send(response, 503, { status: "unavailable" });
+        else send(response, 200, { status: "ready" });
         return;
       }
       if (!path.startsWith("/api/")) {
@@ -160,10 +165,12 @@ export function applicationServer(
       }
       if (!authorized(request, config.token))
         throw new HttpError(401, "API token required");
-      const library = activeLibrary(db, config.source);
       const input = ["POST", "PATCH", "DELETE"].includes(method)
         ? await body(request)
         : {};
+      // Re-read after the final await. A concurrent settings change can finish
+      // while a POST body is still arriving.
+      const library = activeLibrary(db, config.source);
       if (method === "GET" && path === "/api/overview") {
         const current =
           db
@@ -203,16 +210,27 @@ export function applicationServer(
           3650,
           "days",
         );
-        const since = new Date(Date.now() - days * 86400000).toISOString();
-        // Keep the last genuine measurement per day; do not invent points for missing dates.
+        const end = Date.now();
+        const since = new Date(end - days * 86400000).toISOString();
+        const until = new Date(end).toISOString();
+        // Imported snapshots can arrive out of order. Rank genuine UTC
+        // measurements by time, using insertion order only to break ties.
         const points = db
-          .prepare(
-            "SELECT * FROM snapshots WHERE library_id=? AND recorded_at>=? AND id IN (SELECT max(id) FROM snapshots WHERE library_id=? AND recorded_at>=? GROUP BY substr(recorded_at,1,10)) ORDER BY recorded_at",
-          )
-          .all(library.id, since, library.id, since);
+          .prepare(`
+            WITH ranked AS (
+              SELECT id, row_number() OVER (
+                PARTITION BY substr(recorded_at,1,10)
+                ORDER BY recorded_at DESC,id DESC
+              ) AS rank FROM snapshots
+              WHERE library_id=? AND recorded_at BETWEEN ? AND ?
+            )
+            SELECT s.* FROM ranked JOIN snapshots s USING(id)
+            WHERE rank=1 ORDER BY s.recorded_at
+          `)
+          .all(library.id, since, until);
         send(response, 200, {
           since,
-          until: now(),
+          until,
           points: points.map((point) => ({
             ...point,
             formats: point["formats_json"]
@@ -240,6 +258,7 @@ export function applicationServer(
         if (typeof input.enabled !== "boolean")
           throw new HttpError(400, "enabled must be a boolean");
         updateSettings(db, library, name, input.enabled, effort);
+        if (input.enabled && !library.enabled) worker.wake();
         send(response, 200, { ok: true });
         return;
       }
@@ -259,6 +278,8 @@ export function applicationServer(
             !archive ||
             archive.library_id !== library.id ||
             archive.location === "quarantine" ||
+            (archive.location === "converted" && !config.converted) ||
+            archive.status === "offline" ||
             archive.status === "missing"
           )
             throw new HttpError(409, "Archive is not available for processing");
