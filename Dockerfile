@@ -1,5 +1,5 @@
-FROM node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS tools
-RUN apt-get update && apt-get install -y --no-install-recommends libjxl-tools imagemagick tini \
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS tools
+RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends libjxl-tools imagemagick tini \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
@@ -10,7 +10,7 @@ RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY src/ src/
 COPY web/ web/
-COPY scripts/build.ts scripts/build.ts
+COPY scripts/ scripts/
 COPY test/ test/
 RUN pnpm check && pnpm build
 
@@ -23,9 +23,12 @@ RUN pnpm prune --prod
 
 FROM tools AS runtime
 ARG REVISION=development
+ARG VERSION=development
+ARG SOURCE=https://github.com/AngelaDMerkel/cbzxl
 LABEL org.opencontainers.image.title="CBZXL" \
       org.opencontainers.image.description="A compact TypeScript comic archive optimizer" \
-      org.opencontainers.image.source="https://github.com/AngelaDMerkel/CBZXL" \
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 COPY --from=production-dependencies /app/node_modules/ node_modules/
 COPY package.json ./

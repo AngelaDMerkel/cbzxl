@@ -1,15 +1,25 @@
 services:
   cbzxl:
     build: .
-    image: cbzxl:local
+    image: ${CBZXL_IMAGE:-cbzxl:local}
     user: "${PUID:-1000}:${PGID:-1000}"
-    env_file: .env
     environment:
       HOST: 0.0.0.0
       PORT: 5000
       SOURCE_DIR: ${SOURCE_DIR:-/library/source}
       DB_PATH: /config/cbzxl.sqlite3
       SCRATCH_DIR: /work
+      API_TOKEN: ${API_TOKEN:-}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      CONVERTED_DIR: ${CONVERTED_DIR:-}
+      QUARANTINE_DIR: ${QUARANTINE_DIR:-}
+      CPU_LIMIT: ${CPU_LIMIT:-2}
+      MEMORY_LIMIT_MB: ${MEMORY_LIMIT_MB:-2048}
+      ENCODER_EFFORT: ${ENCODER_EFFORT:-7}
+      ARCHIVE_STABLE_SECONDS: ${ARCHIVE_STABLE_SECONDS:-2}
+      MAX_ARCHIVE_MB: ${MAX_ARCHIVE_MB:-8192}
+      MAX_ARCHIVE_ENTRIES: ${MAX_ARCHIVE_ENTRIES:-10000}
+      COMMAND_TIMEOUT_SECONDS: ${COMMAND_TIMEOUT_SECONDS:-600}
     ports:
       - "127.0.0.1:${PORT:-5000}:5000"
     volumes:
@@ -28,12 +38,15 @@ services:
 
   migrate:
     profiles: [migration]
+    network_mode: none
+    mem_limit: ${MIGRATION_MEMORY:-2g}
+    cpus: ${CPU_LIMIT:-2}
+    pids_limit: 64
     build:
       context: .
       dockerfile: Dockerfile.migrate
-    image: cbzxl-migrate:local
+    image: ${CBZXL_MIGRATE_IMAGE:-cbzxl-migrate:local}
     user: "${PUID:-1000}:${PGID:-1000}"
-    env_file: .env
     environment:
       SOURCE_DIR: ${SOURCE_DIR:-/library/source}
       DB_PATH: /config/cbzxl.sqlite3
