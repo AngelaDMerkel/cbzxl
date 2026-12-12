@@ -108,8 +108,8 @@ export function applicationServer(
   worker: Worker,
   staticDirectory = resolve("dist"),
 ) {
-  const runPolicy = (value: unknown) =>
-    parsePolicy(value, setting<number>(db, "effort", config.effort), config.threads);
+  const runPolicy = (value: unknown, maxThreads = config.threads) =>
+    parsePolicy(value, setting<number>(db, "effort", config.effort), maxThreads);
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]", ...config.allowedHosts]);
   // A wildcard listen address inside a container is not a public host name.
   if (config.host !== "0.0.0.0" && config.host !== "::") {
@@ -266,8 +266,11 @@ export function applicationServer(
         return;
       }
       if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
-        if (method === "PUT")
-          saveSchedule(db, library, input, runPolicy(input.policy));
+        if (method === "PUT") {
+          // A reduced CPU_LIMIT must not prevent turning off an old schedule.
+          const policy = runPolicy(input.policy, input.enabled === false ? 64 : config.threads);
+          saveSchedule(db, library, input, policy);
+        }
         send(response, 200, getSchedule(db, library));
         return;
       }

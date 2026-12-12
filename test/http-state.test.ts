@@ -204,6 +204,21 @@ test("scratch preflight requires a writable directory and leaves no probe", asyn
   }
 });
 
+test("a previous thread limit can be retained when disabling a schedule after a CPU limit change", async (t) => {
+  const { request, config } = fixture(t, { CPU_LIMIT: "4" });
+  const schedule = {
+    kind: "interval", hours: 6, enabled: true, scope: "changed",
+    policy: { mode: "lossless", threads: 4 },
+  };
+  const put = (enabled: boolean) => request("PUT", "/api/schedule", { ...schedule, enabled });
+  assert.equal((await put(true)).status, 200);
+  config.threads = 2;
+  assert.equal((await put(false)).status, 200);
+  assert.equal((await put(true)).status, 400);
+  const saved = (await request("GET", "/api/schedule")).data as { nextRun: string | null };
+  assert.equal(saved.nextRun, null);
+});
+
 test("the schedule endpoint validates policies and saves one opt-in schedule per library", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-07-01T23:00:00Z") });
   const { request, db, wake } = fixture(t, {
