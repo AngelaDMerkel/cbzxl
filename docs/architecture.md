@@ -22,7 +22,18 @@ The browser bundle has no runtime dependencies.
 
 ## Conversion and recovery
 
-Discovery records file identity and computes SHA-256 for eligible archives.
+Discovery enumerates the library, then checks file identities and computes
+SHA-256 for new or changed files. The worker inspects up to four archives
+at a time, bounded by the CPU thread limit. It applies each batch in path
+order in a short transaction after all file reads have settled. Conversion
+and publication still run one archive at a time.
+
+During discovery and indexing, `GET /api/overview` includes
+`progress.scan` with the number of directories visited, archives found
+and entries indexed (`directories`, `found`, `indexed`). The total found
+can grow during discovery. At conversion, the worker removes `scan` and
+resets `startedAt` so the throughput estimate excludes time spent indexing.
+
 Extraction uses flat temporary names inside a private workspace. The reader
 checks each ZIP entry's size and CRC and rejects unsafe paths, duplicates and
 special files.
