@@ -15,6 +15,7 @@ import {
   verifyArchive,
   writeArchive,
 } from "./archive.ts";
+import { legacyProtection } from "./legacy-fingerprints.ts";
 import { convertPage } from "./codec.ts";
 import type { Tools } from "./codec.ts";
 import { contains, parsePolicy } from "./config.ts";
@@ -82,6 +83,22 @@ export class Worker {
       )
       .run(now());
     await recoverTransfers(this.db, this.config);
+    // Earlier v6 builds cached file identities without checking renamed
+    // imports. Force one fresh fingerprint pass for those libraries.
+    transaction(this.db, () => {
+      if (
+        this.db
+          .prepare("SELECT 1 FROM meta WHERE key='legacy_signatures_v1'")
+          .get()
+      )
+        return;
+      this.db.exec(`
+        UPDATE archives SET identity_json=NULL
+        WHERE library_id IN (SELECT library_id FROM archives WHERE legacy_json<>'{}')
+          AND status<>'missing' AND lossy_state IN ('unprocessed','lossless');
+        INSERT INTO meta(key,value) VALUES ('legacy_signatures_v1','true');
+      `);
+    });
     await mkdir(this.config.scratch, { recursive: true });
     for await (const entry of await opendir(this.config.scratch)) {
       if (!entry.name.startsWith("archive-") || !entry.isDirectory()) continue;
@@ -237,6 +254,14 @@ export class Worker {
     )
       return { archive: stored, changed: false };
     const fingerprint = await hashFile(path, signal);
+    const legacy = await legacyProtection(
+      this.db,
+      library.id,
+      path,
+      stamp.size,
+      this.config,
+      signal,
+    );
     await unchanged(path, stamp, fingerprint);
     if (
       stored &&
@@ -245,13 +270,16 @@ export class Worker {
     ) {
       this.db
         .prepare(
-          "UPDATE archives SET fingerprint=?,identity_json=?,mtime_ms=?,size=? WHERE id=?",
+          "UPDATE archives SET fingerprint=?,identity_json=?,mtime_ms=?,size=?,lossy_state=? WHERE id=?",
         )
         .run(
           fingerprint,
           json(stamp),
           Number(stamp.mtime) / 1e6,
           stamp.size,
+          stored.lossy_state === "lossy"
+            ? "lossy"
+            : (legacy ?? stored.lossy_state),
           stored.id,
         );
       return {
@@ -259,12 +287,13 @@ export class Worker {
         changed: !stored.format_counts,
       };
     }
-    const protection = inheritedProtection(
+    const inherited = inheritedProtection(
       this.db,
       library.id,
       file.path,
       fingerprint,
     );
+    const protection = inherited === "lossy" ? "lossy" : (legacy ?? inherited);
     const id = randomUUID();
     transaction(this.db, () => {
       if (stored)

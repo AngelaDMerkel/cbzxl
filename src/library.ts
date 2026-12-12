@@ -150,13 +150,22 @@ export function inheritedProtection(
   path: string,
   hash: string,
 ): LossyState {
-  const history = db
+  // A second copy discovered in this same scan carries no history of its
+  // own. Only positive evidence follows a fingerprint. A reused path remains
+  // conservative even when its new contents have never been seen.
+  const samePath = db
+    .prepare("SELECT lossy_state FROM archives WHERE library_id=? AND path=?")
+    .all(library, path);
+  const sameContent = db
     .prepare(
-      "SELECT lossy_state FROM archives WHERE library_id=? AND (path=? OR fingerprint=?)",
+      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? AND lossy_state IN ('lossy','unknown')",
     )
-    .all(library, path, hash);
-  if (history.some((row) => row["lossy_state"] === "lossy")) return "lossy";
-  if (history.length) return "unknown";
+    .all(hash, library);
+  if (
+    [...samePath, ...sameContent].some((row) => row["lossy_state"] === "lossy")
+  )
+    return "lossy";
+  if (samePath.length || sameContent.length) return "unknown";
   const orphan = db
     .prepare(
       "SELECT 1 FROM results r LEFT JOIN runs j ON j.id=r.run_id WHERE r.path=? AND (j.library_id=? OR j.library_id IS NULL) LIMIT 1",
