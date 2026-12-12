@@ -82,6 +82,10 @@ export function openDatabase(path: string): DatabaseSync {
     );
     db.exec(`
       CREATE INDEX IF NOT EXISTS archive_history_path ON archives(library_id,path);
+      CREATE INDEX IF NOT EXISTS archive_protection ON archives(library_id,fingerprint,lossy_state)
+        WHERE fingerprint IS NOT NULL;
+      DROP INDEX IF EXISTS archive_fingerprint;
+      CREATE INDEX IF NOT EXISTS issue_archive ON issues(archive_id,kind,state);
       CREATE INDEX IF NOT EXISTS results_history_path ON results(path,run_id);
       CREATE TABLE IF NOT EXISTS review_events(
         id INTEGER PRIMARY KEY,

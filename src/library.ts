@@ -164,16 +164,19 @@ export function inheritedProtection(
   const samePath = db
     .prepare("SELECT lossy_state FROM archives WHERE library_id=? AND path=?")
     .all(library, path);
+  // One matching lossy record takes precedence over any number of unknowns.
   const sameContent = db
     .prepare(
-      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? AND lossy_state IN ('lossy','unknown')",
+      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? " +
+        "AND lossy_state IN ('lossy','unknown') ORDER BY lossy_state LIMIT 1",
     )
-    .all(hash, library);
+    .get(hash, library);
   if (
-    [...samePath, ...sameContent].some((row) => row["lossy_state"] === "lossy")
+    sameContent?.lossy_state === "lossy" ||
+    samePath.some((row) => row["lossy_state"] === "lossy")
   )
     return "lossy";
-  if (samePath.length || sameContent.length) return "unknown";
+  if (samePath.length || sameContent) return "unknown";
   const orphan = db
     .prepare(
       "SELECT 1 FROM results r LEFT JOIN runs j ON j.id=r.run_id WHERE r.path=? AND (j.library_id=? OR j.library_id IS NULL) LIMIT 1",
@@ -189,12 +192,11 @@ export function reconcileProtection(db: DatabaseSync, library: string): void {
     "UPDATE archives AS a SET lossy_state=?,updated_at=? " +
       "WHERE a.library_id=? AND a.fingerprint IS NOT NULL " +
       "AND a.lossy_state<>'lossy' AND a.lossy_state<>? " +
-      "AND EXISTS (SELECT 1 FROM archives AS evidence " +
-      "WHERE evidence.library_id=a.library_id AND evidence.fingerprint=a.fingerprint " +
-      "AND evidence.lossy_state=?)",
+      "AND a.fingerprint IN (SELECT fingerprint FROM archives " +
+      "WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state=?)",
   );
   for (const protection of ["lossy", "unknown"] as const) {
-    update.run(protection, now(), library, protection, protection);
+    update.run(protection, now(), library, protection, library, protection);
   }
 }
 export function addIssue(

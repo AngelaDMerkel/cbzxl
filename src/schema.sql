@@ -67,7 +67,6 @@ CREATE TABLE imports(
 ) STRICT;
 CREATE INDEX archive_location ON archives(library_id,location,status);
 CREATE UNIQUE INDEX archive_active_path ON archives(library_id,location,path) WHERE status <> 'missing';
-CREATE INDEX archive_fingerprint ON archives(fingerprint);
 CREATE INDEX run_queue ON runs(status,queued_at);
 CREATE INDEX results_history ON results(archive_id,created_at);
 CREATE INDEX results_run ON results(run_id,archive_id);

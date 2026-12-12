@@ -14,6 +14,7 @@ test("upgrade interrupts unverifiable work, retains the prior root and indexes h
   const schema = await readFile(new URL("../src/schema.sql", import.meta.url), "utf8");
   old.exec(schema);
   old.exec(`
+    CREATE INDEX archive_fingerprint ON archives(fingerprint);
     ALTER TABLE runs DROP COLUMN library_root;
     ALTER TABLE runs DROP COLUMN library_identity;
     INSERT INTO libraries(id,name,root_path) VALUES('books','Books','/original');
@@ -36,6 +37,8 @@ test("upgrade interrupts unverifiable work, retains the prior root and indexes h
       assert.deepEqual(roots.map((row) => row.library_root), [null, "/original"]);
       for (const [table, index] of [
         ["archives", "archive_history_path"],
+        ["archives", "archive_protection"],
+        ["issues", "issue_archive"],
         ["results", "results_history_path"],
       ] as const) {
         assert.ok(db.prepare("SELECT 1 FROM pragma_index_list(?) WHERE name=?").get(table, index));
