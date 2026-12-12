@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
 import { setting, setSetting, transaction } from "./database.ts";
-import { activeLibrary, directoryIdentity, enqueue } from "./library.ts";
+import { activeLibrary, availableForSchedule, directoryIdentity, enqueue } from "./library.ts";
 import type { Library } from "./library.ts";
 import { nextOccurrence, type Recurrence } from "./recurrence.ts";
 
@@ -93,10 +93,7 @@ export function checkSchedule(db: DatabaseSync, root: string, at = Date.now()): 
   const due = at - stored.next < 60_000 ? stored.next
     : nextOccurrence(schedule, at - 60_000, stored.next);
   stored.next = due > at ? due : nextOccurrence(schedule, at, due);
-  if (
-    !library.enabled || due > at ||
-    db.prepare("SELECT 1 FROM runs WHERE library_id=? AND status IN ('queued','running','stopping') LIMIT 1").get(library.id)
-  ) {
+  if (due > at || !availableForSchedule(db, library, due)) {
     setSetting(db, key(library), stored);
     return false;
   }

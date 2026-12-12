@@ -471,6 +471,21 @@ export function settings(db: DatabaseSync, library: Library, defaultEffort: numb
     .digest("hex");
   return { library, effort, version };
 }
+
+// A schedule can be checked seconds after its due time. Work that has finished
+// since then, or a library that was only just resumed, still occupied that slot.
+export function availableForSchedule(db: DatabaseSync, library: Library, due: number) {
+  if (!library.enabled || setting(db, "resumed_at:" + library.id, 0) > due) return false;
+  const slot = new Date(due).toISOString();
+  return !db.prepare(`
+    SELECT 1 FROM runs WHERE library_id=? AND status IN ('queued','running','stopping')
+    UNION ALL
+    SELECT 1 FROM runs WHERE library_id=? AND source<>'import'
+      AND queued_at<=? AND finished_at>?
+    LIMIT 1
+  `).get(library.id, library.id, slot, slot);
+}
+
 export function updateSettings(
   db: DatabaseSync,
   library: Library,
@@ -479,6 +494,8 @@ export function updateSettings(
   effort: number,
 ): void {
   transaction(db, () => {
+    if (enabled && db.prepare("SELECT 1 FROM libraries WHERE id=? AND enabled=0").get(library.id))
+      setSetting(db, "resumed_at:" + library.id, Date.now());
     db.prepare("UPDATE libraries SET name=?,enabled=? WHERE id=?").run(
       name,
       enabled ? 1 : 0,

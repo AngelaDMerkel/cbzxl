@@ -106,6 +106,37 @@ test("queued, active, paused, and disabled schedules never stack jobs", (t) => {
   assert.equal(db.prepare("SELECT count(*) n FROM runs").get()!.n, 1);
 });
 
+for (const condition of ["paused", "running", "queued"] as const) {
+  test(`a slot that was ${condition} is skipped even if free by the next poll`, (t) => {
+    const { db, root, library } = fixture(t);
+    const due = started + 2 * hour;
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: due - 5000 });
+    saveSchedule(db, library, every, policy, started);
+    let id: string | undefined;
+    if (condition === "paused") updateSettings(db, library, library.name, false, 7);
+    else {
+      id = enqueue(db, library, parsePolicy({}), "changed");
+      if (condition === "running") nextRun(db, root);
+    }
+    const wake = t.mock.fn();
+    const timer = startScheduler(db, root, wake);
+    try {
+      t.mock.timers.tick(10_000); // Resume or finish five seconds after the due time.
+      if (condition === "paused") updateSettings(db, library, library.name, true, 7);
+      else db.prepare("UPDATE runs SET status=?,finished_at=? WHERE id=?").run(
+        condition === "running" ? "succeeded" : "cancelled", new Date().toISOString(), id!,
+      );
+      t.mock.timers.tick(5000);
+      assert.equal(wake.mock.callCount(), 1); // Startup only.
+      assert.equal(db.prepare("SELECT count(*) n FROM runs WHERE source='scheduled'").get()?.n, 0);
+      assert.equal(getSchedule(db, library).nextRun, new Date(due + 2 * hour).toISOString());
+      assert.equal(checkSchedule(db, root, due + 2 * hour), true);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+}
+
 test("a moved library blocks a schedule until explicitly saved again", (t) => {
   const { db, library, root } = fixture(t);
   saveSchedule(db, library, every, policy, started);
