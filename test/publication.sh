@@ -29,6 +29,13 @@ case "$1 $2" in
 esac
 if [[ "$3" == create ]]; then
   echo "$5" >> "$calls"
+  if [[ "${FAIL_TAG:-}" == "${5##*/}" && "${6#*@}" == "$MIGRATOR_DIGEST" ]]; then
+    case "${FAIL_PHASE:-before}" in
+      after) echo "$MIGRATOR_DIGEST" > "$registry/${5##*/}" ;;
+      concurrent) echo "$OTHER" > "$registry/cbzxl:dev" ;;
+    esac
+    exit 1
+  fi
   # Stage assembles an index from two platforms. Promotion copies one digest.
   if [[ $# == 6 ]]; then
     echo "${6#*@}" > "$registry/${5##*/}"
@@ -58,7 +65,7 @@ fi
 STUB
 cat > "$tmp/gh" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$2" == */releases/latest ]]; then echo "$GITHUB_REF_NAME"; else echo "${HEAD_SHA:-$GITHUB_SHA}"; fi
+if [[ "$2" == */releases/latest ]]; then echo "${LATEST_RELEASE:-$GITHUB_REF_NAME}"; else echo "${HEAD_SHA:-$GITHUB_SHA}"; fi
 STUB
 chmod +x "$tmp/docker" "$tmp/gh"
 export PATH="$tmp:$PATH"
@@ -107,4 +114,69 @@ HEAD_SHA=newer bash scripts/promote-images.sh
 if grep -q ':dev$' "$calls"; then exit 1; fi
 bash scripts/promote-images.sh
 test "$(grep -c ':dev$' "$calls")" -eq 2
-echo "Verified separate indexes, archive checksums, tag immutability, opt-in stable aliases and stale-run guard."
+# Seed a previously published pair. A failed request can either leave the
+# server unchanged or lose the response after the remote write succeeded.
+seed_pair() {
+  echo "$X86" > "$registry/cbzxl:$1"
+  echo "$ARM" > "$registry/cbzxl-migrate:$1"
+}
+check_previous() {
+  test "$(cat "$registry/cbzxl:$1")" = "$X86"
+  test "$(cat "$registry/cbzxl-migrate:$1")" = "$ARM"
+}
+expect_failure() {
+  if bash scripts/promote-images.sh >"$tmp/log" 2>&1; then
+    echo "Unexpected success from promotion" >&2
+    exit 1
+  fi
+}
+for phase in before after; do
+  seed_pair dev
+  FAIL_TAG=cbzxl-migrate:dev FAIL_PHASE="$phase" expect_failure
+  check_previous dev
+  : > "$calls"
+  HEAD_SHA=newer bash scripts/promote-images.sh
+  test ! -s "$calls"
+done
+
+# A stale retry must also fail when both names exist but just one was advanced.
+echo "$APP_DIGEST" > "$registry/cbzxl:dev"
+HEAD_SHA=newer expect_failure
+grep -q "incomplete alias set" "$tmp/log"
+test ! -s "$calls"
+seed_pair dev
+
+# A concurrent publisher won the race. Rollback must preserve their write.
+export OTHER="sha256:$(printf '5%.0s' {1..64})"
+FAIL_TAG=cbzxl-migrate:dev FAIL_PHASE=concurrent expect_failure
+test "$(cat "$registry/cbzxl:dev")" = "$OTHER"
+
+# No old tag exists to restore on the very first promotion. A stale retry
+# must flag the split pair. A current retry can fill just the missing half.
+rm "$registry/cbzxl:dev" "$registry/cbzxl-migrate:dev"
+FAIL_TAG=cbzxl-migrate:dev expect_failure
+grep -q "Cannot safely restore" "$tmp/log"
+test "$(cat "$registry/cbzxl:dev")" = "$APP_DIGEST"
+test ! -e "$registry/cbzxl-migrate:dev"
+: > "$calls"
+HEAD_SHA=newer expect_failure
+test ! -s "$calls"
+bash scripts/promote-images.sh
+test "$(cat "$calls")" = "ghcr.io/testowner/cbzxl-migrate:dev"
+
+# Release aliases move together. Roll back all four on the last write and
+# refuse a stale retry of a previously interrupted release.
+export GITHUB_EVENT_NAME=release IMMUTABLE=6.0.0 PROMOTE_MAJOR=6
+seed_pair stable
+seed_pair latest
+FAIL_TAG=cbzxl-migrate:latest FAIL_PHASE=after expect_failure
+check_previous stable
+check_previous latest
+for tag in stable latest; do
+  echo "$APP_DIGEST" > "$registry/cbzxl:$tag"
+  : > "$calls"
+  LATEST_RELEASE=v6.0.1 expect_failure
+  test ! -s "$calls"
+  seed_pair "$tag"
+done
+echo "Verified checksums, immutable tags, stale-pair detection and moving-tag rollback."

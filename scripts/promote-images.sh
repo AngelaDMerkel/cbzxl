@@ -27,35 +27,117 @@ read_tag() {
   return 1
 }
 
-tag_pair() {
-  local tag=$1 i ref actual
-  local -a prior
-  for i in 0 1; do
-    ref="${images[i]}:$tag"
-    prior[i]=$(read_tag "$ref")
-    if [[ "$tag" == "$IMMUTABLE" && "${prior[i]}" != missing && "${prior[i]}" != "${digests[i]}" ]]; then
-      echo "::error::Refusing to overwrite $ref (${prior[i]})" >&2
-      exit 1
-    fi
-  done
-  for i in 0 1; do
-    ref="${images[i]}:$tag"
-    if [[ "${prior[i]}" != "${digests[i]}" ]]; then
-      docker buildx imagetools create -t "$ref" "${images[i]}@${digests[i]}"
-    fi
-    actual=$(read_tag "$ref")
-    test "$actual" = "${digests[i]}"
-    echo "$ref → $actual" >> "$GITHUB_STEP_SUMMARY"
-  done
-}
-tag_pair "$IMMUTABLE"
-if [[ $GITHUB_EVENT_NAME == push ]]; then
-  head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-  if [[ "$head" == "$GITHUB_SHA" ]]; then tag_pair dev; fi
-elif [[ $STABLE == true && $PROMOTE_MAJOR == "${IMMUTABLE%%.*}" ]]; then
-  latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-  if [[ "$latest" == "$GITHUB_REF_NAME" ]]; then
-    tag_pair stable
-    tag_pair latest
+verify_tag() {
+  local ref=$1 expected=$2 actual
+  actual=$(read_tag "$ref")
+  if [[ "$actual" != "$expected" ]]; then
+    echo "::error::$ref changed unexpectedly (expected $expected, found $actual)" >&2
+    exit 1
   fi
+}
+
+# Immutable tags are write-once. A retry can complete an interrupted pair.
+for i in 0 1; do
+  ref="${images[i]}:$IMMUTABLE"
+  prior[i]=$(read_tag "$ref")
+  if [[ "${prior[i]}" != missing && "${prior[i]}" != "${digests[i]}" ]]; then
+    echo "::error::Refusing to overwrite $ref (${prior[i]})" >&2
+    exit 1
+  fi
+done
+for i in 0 1; do
+  ref="${images[i]}:$IMMUTABLE"
+  if [[ "${prior[i]}" == missing ]]; then
+    verify_tag "$ref" missing
+    docker buildx imagetools create -t "$ref" "${images[i]}@${digests[i]}"
+  fi
+  verify_tag "$ref" "${digests[i]}"
+  echo "$ref → ${digests[i]}" >> "$GITHUB_STEP_SUMMARY"
+done
+
+if [[ $GITHUB_EVENT_NAME == push ]]; then
+  tags=(dev)
+  eligible=$GITHUB_SHA
+  lookup=("repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+elif [[ $STABLE == true && $PROMOTE_MAJOR == "${IMMUTABLE%%.*}" ]]; then
+  tags=(stable latest)
+  eligible=$GITHUB_REF_NAME
+  lookup=("repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+else
+  exit 0
 fi
+
+# Snapshot all moving aliases before the first write, including both release
+# names. This job is serialized with every other publisher in the workflow.
+count=0
+matched=0
+missing=0
+for tag in "${tags[@]}"; do
+  for i in 0 1; do
+    refs[count]="${images[i]}:$tag"
+    desired[count]=${digests[i]}
+    prior[count]=$(read_tag "${refs[count]}")
+    if [[ "${prior[count]}" == "${desired[count]}" ]]; then matched=$((matched + 1)); fi
+    if [[ "${prior[count]}" == missing ]]; then missing=$((missing + 1)); fi
+    count=$((count + 1))
+  done
+done
+
+current=$(gh api "${lookup[@]}")
+[[ -n "$current" ]]
+if [[ "$current" != "$eligible" ]]; then
+  if (( (matched > 0 && matched < count) || (missing > 0 && missing < count) )); then
+    echo "::error::Stale promotion found an incomplete alias set. Verify both images before retrying." >&2
+    exit 1
+  fi
+  echo "::notice::Stale promotion. Leaving ${tags[*]} unchanged."
+  exit 0
+fi
+
+# GHCR has no multi-tag transaction. On failure, only restore a tag if the
+# registry still shows our digest. Deleting a manifest to undo a newly created
+# alias would also risk other references, including the immutable release.
+last=-1
+rollback() {
+  local status=$? j ref actual old
+  trap - EXIT
+  set +e
+  for ((j=last; j>=0; j--)); do
+    ref=${refs[j]}
+    old=${prior[j]}
+    [[ "$old" == "${desired[j]}" ]] && continue
+    if ! actual=$(read_tag "$ref"); then
+      echo "::error::Check $ref manually. Its previous value was $old." >&2
+      continue
+    fi
+    [[ "$actual" == "$old" ]] && continue
+    if [[ "$actual" != "${desired[j]}" || "$old" == missing ]]; then
+      echo "::error::Cannot safely restore $ref (previous $old, now $actual). Verify the alias pair." >&2
+    elif docker buildx imagetools create -t "$ref" "${ref%:*}@$old" &&
+         actual=$(read_tag "$ref") && [[ "$actual" == "$old" ]]; then
+      echo "::warning::Restored $ref to $old" >&2
+    else
+      echo "::error::Rollback of $ref to $old failed. Verify the alias pair." >&2
+    fi
+  done
+  exit "$status"
+}
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for ((i=0; i<count; i++)); do
+  ref=${refs[i]}
+  if [[ "${prior[i]}" != "${desired[i]}" ]]; then
+    verify_tag "$ref" "${prior[i]}"
+    last=$i
+    docker buildx imagetools create -t "$ref" "${ref%:*}@${desired[i]}"
+    verify_tag "$ref" "${desired[i]}"
+  fi
+done
+for ((i=0; i<count; i++)); do
+  verify_tag "${refs[i]}" "${desired[i]}"
+done
+trap - EXIT INT TERM
+for ((i=0; i<count; i++)); do
+  echo "${refs[i]} → ${desired[i]}" >> "$GITHUB_STEP_SUMMARY"
+done
