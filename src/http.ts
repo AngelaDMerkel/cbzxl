@@ -95,6 +95,12 @@ export function applicationServer(
   worker: Worker,
   staticDirectory = resolve("dist"),
 ) {
+  const hosts = new Set(["127.0.0.1", "localhost", "[::1]", ...config.allowedHosts]);
+  // A wildcard listen address inside a container is not a public host name.
+  if (config.host !== "0.0.0.0" && config.host !== "::") {
+    const bind = config.host.includes(":") ? "[" + config.host + "]" : config.host;
+    hosts.add(new URL("http://" + bind).hostname);
+  }
   return createServer(async (request, response) => {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
@@ -104,14 +110,15 @@ export function applicationServer(
     );
     try {
       const host = request.headers.host ?? "";
-      if (!host || /[\s/\\]/.test(host))
+      if (!host || /[\s/\\@?#%]/.test(host) || !URL.canParse("http://" + host))
         throw new HttpError(400, "Invalid host");
-      const url = new URL(request.url ?? "/", "http://" + host);
-      if (
-        ["127.0.0.1", "localhost", "::1"].includes(config.host) &&
-        !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
-      )
+      const base = new URL("http://" + host);
+      if (!hosts.has(base.hostname))
         throw new HttpError(403, "Host is not allowed");
+      const target = request.url ?? "/";
+      if (!target.startsWith("/") || /^\/[/\\]/.test(target))
+        throw new HttpError(400, "Invalid request target");
+      const url = new URL(target, base);
       if (request.headers.origin) {
         let origin: URL;
         try {
@@ -120,7 +127,7 @@ export function applicationServer(
           throw new HttpError(403, "Origin is not allowed");
         }
         if (
-          origin.host !== host ||
+          origin.host !== host.toLowerCase() ||
           !["http:", "https:"].includes(origin.protocol)
         )
           throw new HttpError(403, "Origin is not allowed");

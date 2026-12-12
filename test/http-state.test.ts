@@ -12,9 +12,9 @@ import { Worker } from "../src/worker.ts";
 
 // Deliver an optional settings mutation between two request body chunks.
 // Direct dispatch makes the race deterministic without opening a socket.
-function fixture(t: TestContext) {
+function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   const db = openDatabase(":memory:");
-  const config = configFromEnv({ SOURCE_DIR: "/synthetic-library" });
+  const config = configFromEnv({ ...env, SOURCE_DIR: "/synthetic-library" });
   const library = activeLibrary(db, config.source);
   const worker = new Worker(db, config, {
     encoder: "unused", decoder: "unused", imagemagick: "unused",
@@ -118,6 +118,25 @@ test("trends select the newest measurement by time, breaking ties by id", async 
   assert.deepEqual(points.map((p) => [p.recorded_at, p.current_bytes]), [
     [day + "T20:00:00.000Z", 201],
   ]);
+});
+
+test("container binds require an explicit public host and matching browser origin", async (t) => {
+  const { request } = fixture(t, {
+    HOST: "0.0.0.0",
+    ALLOWED_HOSTS: "books.example.org, [2001:db8::1]",
+  });
+  const get = (host: string, origin?: string) =>
+    request("GET", "/health", {}, undefined, { host, origin }).then((r) => r.status);
+  assert.equal(await get("localhost:5000"), 200);
+  assert.equal(await get("127.0.0.1"), 200);
+  assert.equal(await get("[::1]:5000"), 200);
+  assert.equal(await get("unknown.example.org"), 403);
+  assert.equal(await get("books.example.org:8443", "https://books.example.org:8443"), 200);
+  assert.equal(await get("books.example.org:8443", "https://books.example.org"), 403);
+  assert.equal(await get("[2001:db8::1]:5000"), 200);
+  assert.equal(await get("books.example.org/path"), 400);
+  for (const value of ["*", "bad:5000", "https://books.example.org", "a,,b"])
+    assert.throws(() => configFromEnv({ ALLOWED_HOSTS: value }), /ALLOWED_HOSTS/);
 });
 
 test("scratch preflight requires a writable directory and leaves no probe", async (t) => {

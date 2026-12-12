@@ -12,6 +12,7 @@ export interface Config {
   database: string;
   scratch: string;
   host: string;
+  allowedHosts: string[];
   port: number;
   token?: string;
   threads: number;
@@ -41,6 +42,19 @@ export function numberSetting(
   return result;
 }
 
+function allowedHosts(value?: string): string[] {
+  if (!value?.trim()) return [];
+  return value.split(",").map((item) => {
+    const host = item.trim().toLowerCase();
+    if (
+      !/^(?:[a-z0-9_.-]+|\[[0-9a-f:.]+\])$/.test(host) ||
+      !URL.canParse("http://" + host)
+    )
+      throw new Error("ALLOWED_HOSTS must contain hostnames or IPs without ports");
+    return new URL("http://" + host).hostname;
+  });
+}
+
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   const optionalPath = (key: string) =>
     env[key]?.trim() ? resolve(env[key]!.trim()) : undefined;
@@ -51,6 +65,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     database: resolve(env.DB_PATH?.trim() || "./data/cbzxl.sqlite3"),
     scratch: resolve(env.SCRATCH_DIR?.trim() || "./data/work"),
     host: env.HOST?.trim() || "127.0.0.1",
+    allowedHosts: allowedHosts(env.ALLOWED_HOSTS),
     port: numberSetting(env.PORT, 5000, 1, 65535, "PORT"),
     token: env.API_TOKEN?.trim() || undefined,
     threads: numberSetting(
@@ -114,9 +129,9 @@ export async function prepareDirectories(config: Config): Promise<Config> {
     const first = await mkdir(path, { recursive: true });
     if (!first) continue;
     // Persist the new directory entries up to the first existing ancestor.
-    for (let child = path; ; child = dirname(child)) {
+    for (let child = resolve(path); ; child = dirname(child)) {
       await syncDirectory(dirname(child));
-      if (child === first) break;
+      if (child === resolve(first) || child === dirname(child)) break;
     }
   }
   const converted = config.converted
