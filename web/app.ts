@@ -17,6 +17,7 @@ interface Run {
 }
 interface Overview {
   library: { id: string; name: string; enabled: number };
+  snapshotId: number | null;
   totals: {
     archives: number;
     currentBytes: number;
@@ -46,6 +47,7 @@ interface Issue {
   state: string;
   note: string | null;
   location: string | null;
+  offline: boolean;
   status: string | null;
   lossy_state: string | null;
   created_at: string;
@@ -83,6 +85,8 @@ interface Archive {
   id: string;
   path: string;
   location: string;
+  offline: boolean;
+  lastReplacement: { created_at: string; mode: string | null } | null;
   status: string;
   lossy_state: string;
 }
@@ -126,6 +130,7 @@ function bytes(value: number): string {
 const date = (value: string | null) =>
   value && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString(undefined, {
+        year: "numeric",
         month: "short",
         day: "numeric",
         hour: "numeric",
@@ -209,20 +214,15 @@ function showLogin() {
     '<p class="caption">Enter the API token configured for this application.</p><form id="login-form" class="form review-form"><label class="field">API token<input name="token" type="password" autocomplete="current-password" required></label><div class="actions"><button class="primary">Connect</button></div></form>',
   );
 }
-function protection(archive: {
-  lossy_state: string | null;
-  location: string | null;
-}): string {
-  if (archive.lossy_state === "lossy")
-    return "Previously lossy · lossy blocked";
-  if (archive.lossy_state === "unknown")
-    return "Uncertain history · lossy blocked";
-  if (archive.location === "quarantine") return "Original in quarantine";
-  return archive.location === "source"
-    ? "Original kept"
-    : archive.location === "converted"
-      ? "Verified output retained"
-      : "Re-review required";
+function archiveSummary(archive: Issue | Archive): string {
+  if (!archive.location) return "No linked archive";
+  const status = archive.offline ? "offline" : label(archive.status ?? "unknown");
+  const policy = archive.lossy_state === "lossy"
+    ? "Previously lossy · lossy blocked"
+    : archive.lossy_state === "unknown"
+      ? "Uncertain history · lossy blocked"
+      : "No lossy restriction recorded";
+  return archive.location + " · " + status + " · " + policy;
 }
 function renderOverview(data: Overview) {
   overview = data;
@@ -247,10 +247,10 @@ function renderOverview(data: Overview) {
           ? "Less than a minute remaining"
           : "About " + Math.ceil(remaining / 60) + " min remaining";
     } else eta = "Estimating time remaining";
-  } else if (data.queued) {
-    stage = "Run queued";
   } else if (!data.library.enabled) {
     stage = "Library paused";
+  } else if (data.queued) {
+    stage = "Run queued";
   } else if (data.previous) {
     stage =
       data.previous.status === "succeeded"
@@ -376,11 +376,7 @@ async function refresh() {
   const data = await api<Overview>("overview");
   online = true;
   renderOverview(data);
-  const key = JSON.stringify([
-    data.totals,
-    data.current?.id,
-    data.previous?.id,
-  ]);
+  const key = JSON.stringify([data.snapshotId, new Date().toISOString().slice(0, 10)]);
   if (key !== chartKey) {
     await trends();
     chartKey = key;
@@ -410,7 +406,7 @@ async function issues() {
       (issueState === "all" ? " selected" : "") +
       ">All review history</option></select></div>" +
       (items.length
-        ? '<table class="table"><colgroup><col width="29%"><col width="46%"><col width="25%"></colgroup><thead><tr><th>Archive</th><th>What happened</th><th>Protection</th></tr></thead><tbody>' +
+        ? '<table class="table"><colgroup><col width="29%"><col width="46%"><col width="25%"></colgroup><thead><tr><th>Archive</th><th>What happened</th><th>Last known status</th></tr></thead><tbody>' +
           items
             .map(
               (item) =>
@@ -429,7 +425,7 @@ async function issues() {
                   ? '<p class="meta">Reviewed</p>'
                   : "") +
                 '</td><td><span class="protection">' +
-                escape(protection(item)) +
+                escape(archiveSummary(item)) +
                 "</span></td></tr>",
             )
             .join("") +
@@ -472,13 +468,13 @@ async function review(id: string, offset = 0) {
   const canRetry =
     issue.archive_id &&
     issue.location !== "quarantine" &&
-    issue.status !== "missing";
+    !issue.offline && issue.status !== "missing";
   showDialog(
     "Review item",
     '<div class="actions"><button class="quiet" data-action="issues">All attention items</button></div><h3 class="detail-title">' +
       escape(issue.path ?? "Imported history") +
       '</h3><p class="caption protection">' +
-      escape(protection(issue)) +
+      escape(archiveSummary(issue)) +
       '</p><p class="message">' +
       escape(issue.message) +
       '</p><p class="caption">' +
@@ -612,9 +608,13 @@ async function archiveDetails(id: string, offset = 0) {
     '<h3 class="detail-title">' +
       escape(data.archive.path) +
       '</h3><p class="caption">' +
-      escape(data.archive.location) +
-      " · " +
-      escape(protection(data.archive)) +
+      "Last known status · " + escape(archiveSummary(data.archive)) +
+      '</p><p class="caption">' +
+      (data.archive.lastReplacement
+        ? "Last accepted replacement · " +
+          escape(date(data.archive.lastReplacement.created_at)) + " · " +
+          escape(data.archive.lastReplacement.mode ?? "Mode not recorded")
+        : "No accepted replacement on record") +
       "</p>" +
       resultsTable(data.results) +
       (data.pages.length
@@ -671,7 +671,7 @@ async function settings() {
     data.limits.threads +
     " CPU threads · " +
     count(data.limits.memoryMb) +
-    ' MB processing budget</p></div></section><section class="settings-section"><h3>Run options</h3><p class="caption">Choose settings for one run. The overview continues to default to lossless.</p><form id="options-form" class="form"><label class="field">Archives<select name="scope"><option value="changed">New, changed, or unsuccessful</option><option value="all">All source archives</option></select></label><label class="field">Mode<select name="mode" id="mode"><option value="lossless">Lossless</option><option value="lossy">Lossy</option></select></label><label class="field" id="distance-field" hidden>Lossy distance<input name="distance" type="number" min="0.1" max="3" step="0.1" value="0.5"></label><p class="caption wide" id="lossy-note" hidden>Lossy conversion changes image content. Archives with uncertain or previously lossy history remain blocked.</p><div class="actions wide"><button class="primary">Start this run</button></div></form></section>';
+    ' MB processing budget</p></div></section><section class="settings-section"><h3>Run options</h3><p class="caption">Choose settings for one run. The overview continues to default to lossless.</p><form id="options-form" class="form"><label class="field">Archives<select name="scope"><option value="changed">New, changed, or unsuccessful</option><option value="all">All source archives</option></select></label><label class="field">Mode<select name="mode" id="mode"><option value="lossless">Lossless</option><option value="lossy">Lossy</option></select></label><label class="field" id="distance-field" hidden>Lossy distance<input name="distance" disabled required type="number" min="0.1" max="3" step="0.1" value="0.5"></label><p class="caption wide" id="lossy-note" hidden>Lossy conversion changes image content. Archives with uncertain or previously lossy history remain blocked.</p><div class="actions wide"><button class="primary">Start this run</button></div></form></section>';
 }
 async function start(body: unknown = {}) {
   await api("runs", "POST", body);
@@ -728,6 +728,7 @@ document.addEventListener("change", (event) => {
   }
   if (target.id === "mode") {
     $("distance-field").hidden = target.value !== "lossy";
+    $("distance-field").querySelector("input")!.disabled = target.value !== "lossy";
     $("lossy-note").hidden = target.value !== "lossy";
   }
 });
@@ -799,7 +800,9 @@ document.addEventListener("submit", (event) => {
         scope: values.get("scope"),
         policy: {
           mode: values.get("mode"),
-          distance: Number(values.get("distance")),
+          ...(values.get("mode") === "lossy"
+            ? { distance: Number(values.get("distance")) }
+            : {}),
         },
       });
       $("settings").hidden = true;

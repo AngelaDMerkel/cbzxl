@@ -22,7 +22,6 @@
 }
 body {
   margin: 0;
-  min-width: 960px;
   min-height: 100vh;
   display: flex;
   align-items: center;
@@ -66,7 +65,7 @@ a {
   color: var(--blue);
 }
 .content {
-  width: 920px;
+  width: min(100%, 920px);
   padding: 46px 40px;
   margin: auto;
   text-align: center;
@@ -267,6 +266,42 @@ h2 {
   min-height: 37px;
   text-align: center;
   margin-top: 9px;
+}
+.chart [role="slider"] {
+  cursor: crosshair;
+}
+.chart .cursor {
+  stroke: var(--muted);
+  stroke-dasharray: 2 3;
+}
+.chart details {
+  font-size: 12px;
+  text-align: center;
+  color: var(--muted);
+}
+.chart summary {
+  cursor: pointer;
+}
+.chart-scroll {
+  overflow: auto;
+  max-height: 240px;
+  margin-top: 8px;
+}
+.chart table {
+  min-width: 100%;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  text-align: right;
+}
+.chart th, .chart td {
+  padding: 4px;
+  border-bottom: 1px solid var(--track);
+}
+.chart th:first-child, .chart td:first-child {
+  text-align: left;
+}
+.trends > section, .field {
+  min-width: 0;
 }
 .chart-empty {
   min-height: 232px;
@@ -530,6 +565,18 @@ dialog::backdrop {
 }
 .loading {
   opacity: 0.65;
+}
+@media (max-width: 800px) {
+  .content { padding: 24px 16px; }
+  .trends, .form { grid-template-columns: minmax(0, 1fr); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .actions { flex-wrap: wrap; gap: 12px; }
+  .header { grid-template-columns: minmax(0, 1fr) auto; }
+  .identity { grid-column: 1; }
+  .settings-button { grid-column: 2; }
+  .value { font-size: 23px; white-space: normal; overflow-wrap: anywhere; }
+  dialog { max-width: calc(100vw - 24px); padding: 16px; }
+  .table th, .table td { padding-right: 6px; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) {
   progress::-webkit-progress-value {

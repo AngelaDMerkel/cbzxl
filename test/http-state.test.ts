@@ -121,6 +121,20 @@ test("disabled and offline converted storage prevent retries", async (t) => {
     INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at)
       VALUES('book',?,'test.cbz','converted','optimized','','')
   `).run(library.id);
+  db.exec(`
+    INSERT INTO issues(id,archive_id,kind,message,created_at,updated_at)
+      VALUES(1,'book','inspection','Please review','','');
+    INSERT INTO results(archive_id,path,outcome,mode,created_at)
+      VALUES('book','test.cbz','optimized','lossless','2025'),
+            ('book','test.cbz','unchanged','lossless','2026');
+  `);
+  const { issue } = (await request("GET", "/api/issues/1")).data as { issue: { offline: boolean } };
+  assert.equal(issue.offline, true);
+  const { archive } = (await request("GET", "/api/archives/book?limit=1")).data as {
+    archive: { offline: boolean; lastReplacement: unknown };
+  };
+  assert.equal(archive.offline, true);
+  assert.deepEqual(archive.lastReplacement, { created_at: "2025", mode: "lossless" });
   const retry = () => request("POST", "/api/runs", { archiveId: "book" });
   assert.equal((await retry()).status, 409);
   config.converted = "/synthetic-converted";

@@ -95,6 +95,12 @@ const issueQuery = `
   WHERE (a.library_id=? OR i.archive_id IS NULL)
 `;
 
+function offline(config: Config, location: unknown, status: unknown) {
+  return status === "offline" ||
+    (location === "converted" && !config.converted) ||
+    (location === "quarantine" && !config.quarantine);
+}
+
 export function applicationServer(
   db: DatabaseSync,
   config: Config,
@@ -207,6 +213,9 @@ export function applicationServer(
         send(response, 200, {
           library,
           totals: totals(db, library.id),
+          snapshotId: db.prepare(
+            "SELECT id FROM snapshots WHERE library_id=? AND recorded_at<=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
+          ).get(library.id, now())?.id ?? null,
           current,
           previous,
           queued,
@@ -291,8 +300,7 @@ export function applicationServer(
             !archive ||
             archive.library_id !== library.id ||
             archive.location === "quarantine" ||
-            (archive.location === "converted" && !config.converted) ||
-            archive.status === "offline" ||
+            offline(config, archive.location, archive.status) ||
             archive.status === "missing"
           )
             throw new HttpError(409, "Archive is not available for processing");
@@ -363,7 +371,11 @@ export function applicationServer(
             .prepare(
               issueQuery + " AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
             )
-            .all(library.id, state, state, limit, offset),
+            .all(library.id, state, state, limit, offset)
+            .map((issue) => ({
+              ...issue,
+              offline: offline(config, issue.location, issue.status),
+            })),
         });
         return;
       }
@@ -377,7 +389,10 @@ export function applicationServer(
           const events = db.prepare(
             "SELECT * FROM review_events WHERE issue_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
           ).all(id, limit, offset);
-          send(response, 200, { issue, events });
+          send(response, 200, {
+            issue: { ...issue, offline: offline(config, issue.location, issue.status) },
+            events,
+          });
           return;
         }
         const state = input.state;
@@ -411,7 +426,15 @@ export function applicationServer(
           throw new HttpError(404, "Archive not found");
         const { limit, offset } = page(url);
         send(response, 200, {
-          archive,
+          archive: {
+            ...archive,
+            offline: offline(config, archive.location, archive.status),
+            lastReplacement: db.prepare(`
+              SELECT created_at,mode FROM results
+              WHERE archive_id=? AND outcome='optimized'
+              ORDER BY created_at DESC,id DESC LIMIT 1
+            `).get(archive.id) ?? null,
+          },
           results: db
             .prepare(
               "SELECT * FROM results WHERE archive_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
