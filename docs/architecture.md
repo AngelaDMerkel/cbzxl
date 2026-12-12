@@ -43,13 +43,15 @@ and unsupported entries never go to the encoder.
    the intended result and page history.
 2. Both routes use a private, recorded directory beside the source to hold
    the original. The worker checks the displaced file's identity and hash.
-   Publication requires hard links on the destination filesystem.
+   A same-filesystem move with `mv -n` publishes the complete staged file.
+   The worker checks that the move consumed staging and that the destination
+   is the expected file. This protocol does not require hard links.
 
-   - **In place.** The worker checks hard-link support, moves the original
-     and links the staged output into place. The archive name is absent
+   - **In place.** The worker moves the original to private storage, then
+     moves the staged output into place. The archive name is briefly absent
      while CBZXL verifies the displaced original. A file arriving at that
-     name prevents the link and survives the conflict.
-   - **Converted or quarantine directory.** CBZXL links the output first.
+     name prevents publication and survives the conflict.
+   - **Converted or quarantine directory.** CBZXL publishes the output first.
      It syncs and verifies the destination and checks it again after hashing
      the source, before moving the original. The source and destination can
      reside on separate filesystems.
@@ -57,9 +59,10 @@ and unsupported entries never go to the encoder.
 3. The worker syncs the destination file and its parent directories through
    the configured root on every publication or recovery. It verifies the
    published file and commits history, counters and the transfer's
-   `committed` state together. Only then does it remove staging and the
-   verified original. If cleanup stops, the next recovery resumes cleanup
-   without counting the result again.
+   `committed` state together. The worker keeps the original open until it
+   checks the destination after cleanup. If it detects a concurrent upload
+   at that point, it recovers the old bytes to private storage for review.
+   If cleanup stops, the next recovery resumes without counting the result again.
 
 Startup and each run retry pending transfers. Unexpected files, changed
 identities, unavailable roots or sync failures can block a transfer. CBZXL

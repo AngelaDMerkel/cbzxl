@@ -32,6 +32,9 @@ in `ALLOWED_HOSTS` and terminate HTTPS at the proxy. See [container operations](
 for mounts, resource limits and the pull-only GHCR deployment option.
 
 With only `SOURCE_DIR`, optimized results replace their source in place.
+Hard links are unnecessary. For uploads over SMB, a temporary filename
+such as `book.cbz.part` keeps a long or paused upload out of the scan.
+Rename it to `book.cbz` when the upload finishes.
 Defining `CONVERTED_DIR` sends only verified, smaller archives there, preserving
 their relative paths. The source is removed after the output and its recoverable
 history are durable. Archives needing no changes stay in the source.
@@ -42,15 +45,15 @@ Encoder failures and uncertain history retain the source for review.
 
 Stop the old application and follow [the migration guide](docs/migration.md).
 The separate migration container supports a dry run, verifies the imported
-database and report, and keeps the old database by default. Explicit cleanup
-requires `--remove-source` and exclusive offline access. Keep an independent
-backup. The [v5 upgrade and rollback procedure](docs/migration.md#upgrade-the-v5-compose-named-volume)
+database and report, and always keeps the old database for rollback.
+Keep an independent backup. The [v5 upgrade and rollback procedure](docs/migration.md#upgrade-the-v5-compose-named-volume)
 covers the previous named volume, paths, API token and health check.
 
 ## Run natively
 
 Install Node 24.22.3 or newer in the 24.x series, pnpm 11.25.0, libjxl's `cjxl` and `djxl` tools (tested with
-0.11.2), and ImageMagick 7. Set the paths in `.env` to local directories:
+0.11.2), and ImageMagick 7. Publication uses the system `/bin/mv` on macOS
+or GNU coreutils on Linux. Set the paths in `.env` to local directories.
 
 ```dotenv
 SOURCE_DIR=./comics

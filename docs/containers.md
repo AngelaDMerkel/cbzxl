@@ -23,12 +23,23 @@ root, or explicitly add mounts for your alternate container paths.
 
 Scratch space must be separate from library directories, on a filesystem with
 room for extracted pages and candidate output. Publication copies a verified
-candidate beside its destination and requires hard-link support there.
+candidate beside its destination and moves it into place without
+overwriting an occupied name. No hard links are required.
 The original stays in a private directory until publication and history
 are durable. An in-place archive name may be briefly absent while CBZXL
 verifies the displaced original. Source and destination may use different
-filesystems. Keep other writers stopped and preserve hidden `.cbzxl-*`
-entries during recovery. See [publication ordering](architecture.md#publishing-and-recovering-an-archive).
+filesystems. Preserve hidden `.cbzxl-*` entries during recovery.
+See [publication ordering](architecture.md#publishing-and-recovering-an-archive).
+
+### Uploads over SMB
+
+The library can receive SMB uploads while the app runs. To keep a paused
+upload out of discovery, upload under a temporary suffix such as `.part`
+and rename the completed file to `.cbz`. If the client writes final names
+directly, `ARCHIVE_STABLE_SECONDS` defers recently changed files. An idle
+interval alone cannot prove a transfer has finished. Keep the SQLite
+database on a local filesystem with reliable locking. The library needs
+working moves, stable file identities and file and directory syncing.
 
 ## Start, stop, and update
 
