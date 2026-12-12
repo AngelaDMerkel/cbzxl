@@ -138,9 +138,14 @@ export function bindIssues(actions: Actions) {
     const expand = row.querySelector<HTMLButtonElement>(".issue-expand")!;
     expand.setAttribute("aria-label", path);
     row.querySelector("strong")!.textContent = path;
-    row.querySelector(".issue-file span")!.textContent = cause(item.kind);
+    const reason = row.querySelector<HTMLElement>(".issue-file span")!;
+    reason.id = "issue-kind-" + item.id;
+    reason.textContent = cause(item.kind);
     const tag = row.querySelector<HTMLElement>(".issue-tag")!;
+    tag.id = "issue-status-" + item.id;
     tag.textContent = status(item);
+    for (const control of [box, expand])
+      control.setAttribute("aria-describedby", reason.id + " " + tag.id);
     if (item.retryable) tag.classList.add("can-retry");
     if (item.location === "quarantine" && item.state === "needs_review") tag.classList.add("quarantined");
     const detail = row.querySelector<HTMLElement>(".issue-detail")!;
@@ -196,18 +201,22 @@ export function bindIssues(actions: Actions) {
     updateSelection();
   }
 
+  function readPage(nextState: State, nextKind: string, nextOffset: number) {
+    const params = new URLSearchParams({
+      state: nextState, limit: String(pageSize), offset: String(nextOffset),
+    });
+    if (nextKind) params.set("kind", nextKind);
+    return actions.api<Page>("issues?" + params);
+  }
+
   // Filters and selection live together. Never apply an old selection to
   // a different result set, even when the user is only changing pages.
   async function load(nextState = state, nextKind = kind, nextOffset = offset, reset = false) {
-    const params = new URLSearchParams({ state: nextState, limit: String(pageSize) });
-    if (nextKind) params.set("kind", nextKind);
-    params.set("offset", String(nextOffset));
-    let data = await actions.api<Page>("issues?" + params);
+    let data = await readPage(nextState, nextKind, nextOffset);
     if (nextOffset && !data.items.length) {
       // The previous page may have disappeared after a review or a concurrent edit.
       nextOffset = 0;
-      params.set("offset", "0");
-      data = await actions.api<Page>("issues?" + params);
+      data = await readPage(nextState, nextKind, nextOffset);
     }
     const stale = !reset && page && page.version !== data.version && selection.counts(page).selected > 0;
     if (reset || page?.version !== data.version) selection.selectAll(false);
@@ -342,9 +351,37 @@ export function bindIssues(actions: Actions) {
     });
   };
 
-  return async (reset = false) => {
-    if (reset) await load("needs_review", "", 0, true);
-    else await load();
-    actions.showDialog("Needs attention", panel);
+  // Never replace a user's selection or shared note during a background poll.
+  function watchingRetry() {
+    return panel.closest("dialog")?.open && !panel.inert && !decision &&
+      !selection.counts(page).selected && page.items.some((item) => item.pendingRetry);
+  }
+  return {
+    async open(reset = false) {
+      if (reset) await load("needs_review", "", 0, true);
+      else await load();
+      actions.showDialog("Needs attention", panel);
+    },
+    async refreshRetries() {
+      if (!watchingRetry()) return;
+      const current = page;
+      const fresh = await readPage(state, kind, offset);
+      if (current !== page || !watchingRetry()) return;
+      page = fresh;
+      render();
+    },
+    canRetry(issue: Issue) {
+      return issue.state === "needs_review" && actions.library()?.enabled &&
+        page.items.some((item) => item.id === issue.id && item.retryable);
+    },
+    retryOne(id: number) {
+      const item = page.items.find((row) => row.id === id);
+      if (!item?.retryable || !actions.library()?.enabled) return;
+      selection.selectAll(false);
+      selection.select(item, true);
+      updateSelection();
+      actions.showDialog("Needs attention", panel);
+      beginDecision("retry");
+    },
   };
 }

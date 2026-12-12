@@ -363,6 +363,8 @@ async function refresh() {
 async function poll() {
   try {
     await refresh();
+    if (!busy && !overview?.current && !overview?.queued)
+      await issues.refreshRetries();
   } catch (error) {
     online = false;
     $<HTMLButtonElement>("run-button").disabled = true;
@@ -395,10 +397,7 @@ async function review(id: string, offset = 0) {
   const { issue, events } = await api<{ issue: Issue; events: ReviewEvent[] }>(
     "issues/" + id + "?offset=" + offset,
   );
-  const canRetry =
-    issue.archive_id &&
-    issue.location !== "quarantine" &&
-    !issue.offline && issue.status !== "missing";
+  const canRetry = issues.canRetry(issue);
   showDialog(
     "Review item",
     '<div class="actions"><button class="quiet" data-action="issues">All attention items</button></div><h3 class="detail-title">' +
@@ -422,7 +421,7 @@ async function review(id: string, offset = 0) {
       "</button>" +
       (canRetry
         ? '<button type="button" class="quiet" data-retry="' +
-          escape(issue.archive_id) +
+          issue.id +
           '">Retry losslessly</button>'
         : "") +
       (issue.archive_id
@@ -578,17 +577,13 @@ async function archiveDetails(id: string, offset = 0) {
       ),
   );
 }
-async function start(body: unknown = {}) {
-  await api("runs", "POST", body);
-  await refresh();
-}
 $("run-button").addEventListener(
   "click",
   () =>
     void action(async () => {
       if (overview?.current)
         await api("runs/" + overview.current.id + "/cancel", "POST", {});
-      else await start();
+      else await api("runs", "POST", {});
       await refresh();
     }),
 );
@@ -611,15 +606,11 @@ document.addEventListener("click", (event) => {
   const button = (event.target as Element).closest<HTMLButtonElement>("button");
   if (!button) return;
   const data = button.dataset;
-  if (data.action === "issues") void action(() => issues());
+  if (data.action === "issues") void action(() => issues.open());
   if (data.action === "runs") void action(() => runs());
   if (data.run) void action(() => runDetails(data.run!));
   if (data.archive) void action(() => archiveDetails(data.archive!));
-  if (data.retry)
-    void action(async () => {
-      await start({ archiveId: data.retry, policy: { mode: "lossless" } });
-      notice("A lossless retry is queued. This review item remains open.");
-    });
+  if (data.retry) issues.retryOne(Number(data.retry));
   if (data.cancel)
     void action(async () => {
       await api("runs/" + data.cancel + "/cancel", "POST", {});
@@ -653,7 +644,7 @@ document.addEventListener("submit", (event) => {
         state: values.get("state"),
         note: values.get("note"),
       });
-      await issues();
+      await issues.open();
       await refresh();
     }
   });
@@ -662,6 +653,6 @@ const issues = bindIssues({
   api, action, refresh, showDialog, review, summary: archiveSummary, date,
   library: () => overview?.library,
 });
-$("attention-button").onclick = () => void action(() => issues(true));
+$("attention-button").onclick = () => void action(() => issues.open(true));
 const refreshSettings = bindSettings({ api, action, refresh });
 void poll();

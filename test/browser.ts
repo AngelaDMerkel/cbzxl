@@ -305,6 +305,15 @@ test("batch review, reopening and lossless retries respect selection across page
     assert.equal(await box(2).isChecked(), false);
     assert.equal(db.prepare("SELECT count(*) n FROM review_events WHERE issue_id=2").get()?.n, 0);
 
+    // Detail retries use the same eligibility and explicit confirmation.
+    await page.getByRole("button", { name: "2.cbz", exact: true }).click();
+    await page.getByRole("button", { name: "Review item", exact: true }).click();
+    await page.getByRole("button", { name: "Retry losslessly", exact: true }).click();
+    await page.getByText("Retry 1 archive losslessly?", { exact: true }).waitFor();
+    await page.locator("#batch-cancel").click();
+    assert.equal(db.prepare("SELECT count(*) n FROM runs").get()?.n, 0);
+    await box(2).uncheck();
+
     // An already optimized archive cannot be retried, even in a mixed selection.
     await box(7).check();
     assert.ok(await retry.isDisabled());
@@ -319,6 +328,11 @@ test("batch review, reopening and lossless retries respect selection across page
     assert.equal(run.status, "succeeded");
     assert.deepEqual(db.prepare("SELECT archive_id FROM results WHERE run_id=?")
       .all(queued.id).map((row) => row.archive_id), ["2"]);
+    await page.locator("#issue-status-2").getByText("Recovered", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "2.cbz", exact: true }).click();
+    await page.getByRole("button", { name: "Review item", exact: true }).click();
+    await page.locator("#review-form").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Retry losslessly" }).count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
