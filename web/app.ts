@@ -51,6 +51,11 @@ interface Issue {
   created_at: string;
   details_json: string;
 }
+interface ReviewEvent {
+  state: string;
+  note: string;
+  created_at: string;
+}
 interface Result {
   id: number;
   archive_id: string | null;
@@ -437,12 +442,7 @@ async function issues() {
   ))
     button.addEventListener(
       "click",
-      () =>
-        void action(() =>
-          review(
-            items.find((item) => String(item.id) === button.dataset.issue)!,
-          ),
-        ),
+      () => void action(() => review(button.dataset.issue!)),
     );
 }
 function pagination(name: string, offset: number, length: number) {
@@ -465,7 +465,10 @@ function pagination(name: string, offset: number, length: number) {
     "</div>"
   );
 }
-async function review(issue: Issue) {
+async function review(id: string, offset = 0) {
+  const { issue, events } = await api<{ issue: Issue; events: ReviewEvent[] }>(
+    "issues/" + id + "?offset=" + offset,
+  );
   const canRetry =
     issue.archive_id &&
     issue.location !== "quarantine" &&
@@ -483,10 +486,8 @@ async function review(issue: Issue) {
       " · " +
       escape(date(issue.created_at)) +
       "</p>" +
-      (issue.note
-        ? '<p class="message review-note">Previous note: ' +
-          escape(issue.note) +
-          "</p>"
+      (!events.length && !offset && issue.note
+        ? '<p class="message review-note">Previous note · ' + escape(issue.note) + "</p>"
         : "") +
       '<form id="review-form" class="form review-form" data-id="' +
       issue.id +
@@ -505,7 +506,14 @@ async function review(issue: Issue) {
         : "") +
       '</div><input type="hidden" name="state" value="' +
       (issue.state === "needs_review" ? "reviewed" : "needs_review") +
-      '"></form>',
+      '"></form>' +
+      (events.length ? '<h3 class="detail-title">Review history</h3>' : "") +
+      events.map((event) =>
+        '<p class="caption">' + escape(label(event.state)) + " · " +
+        escape(date(event.created_at)) + '</p><p class="message review-note">' +
+        escape(event.note) + "</p>",
+      ).join("") +
+      pagination("review:" + id, offset, events.length),
   );
 }
 async function runs(offset = 0) {
@@ -754,6 +762,8 @@ document.addEventListener("click", (event) => {
         issueOffset = offset;
         await issues();
       } else if (data.page === "runs") await runs(offset);
+      else if (data.page!.startsWith("review:"))
+        await review(data.page!.slice(7), offset);
       else if (data.page!.startsWith("run:"))
         await runDetails(data.page!.slice(4), offset);
       else await archiveDetails(data.page!.slice(8), offset);

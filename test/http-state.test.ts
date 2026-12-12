@@ -86,6 +86,35 @@ test("readiness distinguishes a stopped worker from a processing error", async (
   assert.equal((await request("GET", "/live")).status, 200);
 });
 
+test("review and reopen events preserve the previous decision with its timestamp", async (t) => {
+  const { db, request } = fixture(t);
+  db.exec(`
+    INSERT INTO issues(id,kind,message,note,created_at,updated_at)
+      VALUES(1,'imported_review','Please review','Prior note','2025','2025');
+  `);
+  for (const [state, note] of [
+    ["reviewed", "Checked"], ["needs_review", "Investigate"], ["reviewed", "Done"],
+  ]) {
+    assert.equal((await request("PATCH", "/api/issues/1", { state, note })).status, 200);
+  }
+  const { issue, events } = (await request("GET", "/api/issues/1")).data as {
+    issue: { note: string };
+    events: { state: string; note: string; created_at: string }[];
+  };
+  assert.equal(issue.note, "Done");
+  assert.deepEqual(events.map((e) => [e.state, e.note]), [
+    ["reviewed", "Done"],
+    ["needs_review", "Investigate"],
+    ["reviewed", "Checked"],
+    ["needs_review", "Prior note"],
+  ]);
+  assert.equal(events.at(-1)!.created_at, "2025");
+  assert.ok(events.slice(0, 3).every((e) => Number.isFinite(Date.parse(e.created_at))));
+  const page = await request("GET", "/api/issues/1?limit=2&offset=2");
+  assert.deepEqual((page.data as { events: unknown[] }).events, events.slice(2));
+  assert.equal((await request("GET", "/api/issues/2")).status, 404);
+});
+
 test("disabled and offline converted storage prevent retries", async (t) => {
   const { db, library, request, config } = fixture(t);
   db.prepare(`

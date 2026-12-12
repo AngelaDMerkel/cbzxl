@@ -14,7 +14,7 @@ import {
 } from "./library.ts";
 import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
-import { json, now, setting } from "./database.ts";
+import { json, now, setting, transaction } from "./database.ts";
 import type { Worker } from "./worker.ts";
 
 class HttpError extends Error {
@@ -88,6 +88,12 @@ function text(value: unknown, name: string, max: number): string {
     );
   return value.trim();
 }
+
+const issueQuery = `
+  SELECT i.*,a.path,a.location,a.status,a.lossy_state
+  FROM issues i LEFT JOIN archives a ON a.id=i.archive_id
+  WHERE (a.library_id=? OR i.archive_id IS NULL)
+`;
 
 export function applicationServer(
   db: DatabaseSync,
@@ -355,26 +361,46 @@ export function applicationServer(
         send(response, 200, {
           items: db
             .prepare(
-              "SELECT i.*,a.path,a.location,a.status,a.lossy_state FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE (a.library_id=? OR i.archive_id IS NULL) AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
+              issueQuery + " AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
             )
             .all(library.id, state, state, limit, offset),
         });
         return;
       }
       match = path.match(/^\/api\/issues\/(\d+)$/);
-      if (method === "PATCH" && match) {
-        const issue = db
-          .prepare(
-            "SELECT i.id FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE i.id=? AND (a.library_id=? OR i.archive_id IS NULL)",
-          )
-          .get(match[1]!, library.id);
+      if ((method === "GET" || method === "PATCH") && match) {
+        const id = match[1]!;
+        const issue = db.prepare(issueQuery + " AND i.id=?").get(library.id, id);
         if (!issue) throw new HttpError(404, "Issue not found");
-        if (input.state !== "reviewed" && input.state !== "needs_review")
+        if (method === "GET") {
+          const { limit, offset } = page(url);
+          const events = db.prepare(
+            "SELECT * FROM review_events WHERE issue_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+          ).all(id, limit, offset);
+          send(response, 200, { issue, events });
+          return;
+        }
+        const state = input.state;
+        if (state !== "reviewed" && state !== "needs_review")
           throw new HttpError(400, "state must be reviewed or needs_review");
         const note = text(input.note, "Review note", 4000);
-        db.prepare(
-          "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
-        ).run(input.state, note, now(), match[1]!);
+        const at = now();
+        transaction(db, () => {
+          // Preserve a pre-upgrade or imported note before the first edit.
+          db.prepare(`
+            INSERT INTO review_events(issue_id,state,note,created_at)
+            SELECT id,state,note,updated_at FROM issues
+            WHERE id=? AND note<>'' AND NOT EXISTS (
+              SELECT 1 FROM review_events WHERE issue_id=issues.id
+            )
+          `).run(id);
+          db.prepare(
+            "INSERT INTO review_events(issue_id,state,note,created_at) VALUES (?,?,?,?)",
+          ).run(id, state, note, at);
+          db.prepare(
+            "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
+          ).run(state, note, at, id);
+        });
         send(response, 200, { ok: true });
         return;
       }
