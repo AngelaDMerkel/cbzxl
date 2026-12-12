@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PathLike } from "node:fs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { migrate } from "../src/migrate.ts";
 import { hashFile } from "../src/files.ts";
@@ -560,6 +561,108 @@ test("Rust v5 automatic review statuses create no issues while real decisions su
       );
     } finally {
       db.close();
+    }
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("indexed import preserves sparse Rust outcome links under a small V8 heap", async () => {
+  const f = await fixture();
+  try {
+    const db = new DatabaseSync(f.source);
+    try {
+      db.exec(
+        await fs.readFile(
+          new URL("./fixtures/rust-v5.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      db.exec(`
+        INSERT INTO schema_migrations VALUES(3,'2026-01-01');
+        INSERT INTO libraries(id,name,root_path,created_at,updated_at)
+          VALUES('lib','Library','/old','2026-01-01','2026-01-01');
+        INSERT INTO jobs(id,source,library_id,status,policy_json,queued_at)
+          VALUES('job','manual','lib','succeeded','{}','2026-01-01');
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2048)
+          INSERT INTO archives(id,library_id,path,status,created_at,updated_at)
+          SELECT n,'lib','book-'||n||'.cbz','processed','2026-01-01','2026-01-01' FROM seq;
+        INSERT INTO job_archive_outcomes(id,job_id,archive_id,path,outcome,created_at)
+          SELECT id*2,'job',id,path,'optimized',created_at FROM archives;
+        INSERT INTO page_outcomes(job_outcome_id,entry_path,outcome,created_at)
+          SELECT id,'001.jpg','converted',created_at FROM job_archive_outcomes;
+      `);
+    } finally {
+      db.close();
+    }
+    const report = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          "--max-old-space-size=32",
+          fileURLToPath(new URL("../src/migration-cli.ts", import.meta.url)),
+          f.source,
+          "--target",
+          f.target,
+          "--source-root",
+          f.sourceRoot,
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(report.counts.pages, 2048);
+    assert.equal(report.sourceRemoved, false);
+    const target = new DatabaseSync(f.target, { readOnly: true });
+    try {
+      const links = target
+        .prepare(
+          `
+        SELECT count(*) AS matched FROM pages p JOIN results r ON r.id=p.result_id
+        WHERE p.archive_id=r.archive_id AND r.id=2*r.archive_id
+      `,
+        )
+        .get();
+      assert.equal(links?.matched, 2048);
+    } finally {
+      target.close();
+    }
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("Python page links fall back to normalized run paths without archive IDs", async () => {
+  const f = await fixture();
+  try {
+    const db = new DatabaseSync(f.source);
+    try {
+      db.exec(
+        await fs.readFile(
+          new URL("./fixtures/python-v3.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      db.exec(`
+        UPDATE archive_results SET path='/old-library/Series/Book.cbz',archive_id=NULL;
+        UPDATE page_decisions SET path='/old-library/Series/Book.cbz',archive_id=NULL;
+      `);
+    } finally {
+      db.close();
+    }
+    await migrate(f);
+    const target = new DatabaseSync(f.target, { readOnly: true });
+    try {
+      const link = target
+        .prepare(
+          `
+        SELECT p.archive_id FROM pages p JOIN results r ON p.result_id=r.id
+        WHERE p.archive_id=r.archive_id AND r.path='Series/Book.cbz'
+      `,
+        )
+        .get();
+      assert.equal(link?.archive_id, "1");
+    } finally {
+      target.close();
     }
   } finally {
     await fs.rm(f.dir, { recursive: true, force: true });

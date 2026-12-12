@@ -1,5 +1,5 @@
 import { DatabaseSync, backup } from "node:sqlite";
-import type { SQLInputValue } from "node:sqlite";
+import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import fs, { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -196,25 +196,26 @@ function detect(
   }
   return v2 ? "python-v2" : rust ? "rust-v5" : "python-v3";
 }
-function insert(
-  db: DatabaseSync,
-  table: string,
-  record: Record<string, SQLInputValue>,
-): number {
-  const keys = Object.keys(record);
-  return Number(
-    db
-      .prepare(
+// Reuse the small, fixed set of INSERT statements for the entire import.
+// Table names and column names come only from the adapters below.
+function inserter(db: DatabaseSync) {
+  const statements = new Map<string, StatementSync>();
+  return (table: string, record: Record<string, SQLInputValue>): void => {
+    const keys = Object.keys(record);
+    const columns = table + "(" + keys.join(",") + ")";
+    let statement = statements.get(columns);
+    if (!statement) {
+      statement = db.prepare(
         "INSERT INTO " +
-          table +
-          "(" +
-          keys.join(",") +
-          ") VALUES (" +
+          columns +
+          " VALUES (" +
           keys.map(() => "?").join(",") +
           ")",
-      )
-      .run(...Object.values(record)).lastInsertRowid,
-  );
+      );
+      statements.set(columns, statement);
+    }
+    statement.run(...Object.values(record));
+  };
 }
 function sourceRows(
   db: DatabaseSync,
@@ -252,36 +253,38 @@ function importRecords(
   options: MigrationOptions,
   report: MigrationReport,
 ): void {
-  const libraryRoots = new Map<string, string>();
-  const sourceLibraries = [...sourceRows(source, tables, "libraries")];
-  for (const row of sourceLibraries) {
+  const insert = inserter(target);
+  const libraryCount = tables.has("libraries")
+    ? Number(source.prepare("SELECT count(*) AS n FROM libraries").get()!.n)
+    : 0;
+  let primary = "";
+  for (const row of sourceRows(source, tables, "libraries")) {
     const id = text(row["id"]);
     if (!id) throw new Error("Library identity is missing");
     const oldRoot = text(row["root_path"]);
     const mapped =
       options.maps?.[oldRoot] ??
-      (sourceLibraries.length === 1 ? options.sourceRoot : oldRoot);
-    insert(target, "libraries", {
+      (libraryCount === 1 ? options.sourceRoot : oldRoot);
+    insert("libraries", {
       id,
       name: text(row["name"], "Library"),
       root_path: resolve(mapped),
       enabled: Number(row["enabled"] ?? 1) ? 1 : 0,
       legacy_json: json(row),
     });
-    libraryRoots.set(id, oldRoot);
+    if (!primary) primary = id;
   }
-  if (!libraryRoots.size) {
-    const oldRoot = Object.keys(options.maps ?? {})[0] ?? options.sourceRoot;
-    insert(target, "libraries", {
+  const defaultRoot = Object.keys(options.maps ?? {})[0] ?? options.sourceRoot;
+  if (!primary) {
+    primary = "main";
+    insert("libraries", {
       id: "main",
       name: "Comics",
-      root_path: resolve(options.maps?.[oldRoot] ?? options.sourceRoot),
+      root_path: resolve(options.maps?.[defaultRoot] ?? options.sourceRoot),
       enabled: 1,
       legacy_json: "{}",
     });
-    libraryRoots.set("main", oldRoot);
   }
-  const primary = libraryRoots.keys().next().value!;
   if (
     target
       .prepare("SELECT count(*) AS n FROM libraries WHERE root_path=?")
@@ -291,22 +294,31 @@ function importRecords(
       "Exactly one library must match SOURCE_DIR. Use --map OLD_ROOT=SOURCE_DIR for the active library",
     );
   }
-  // shortcut: ID maps use memory proportional to history; use temporary SQL maps for multi-million-row imports.
-  const archives = new Map<string, string>();
-  const byPath = new Map<string, string>();
-  const runIds = new Set<string>();
-  const resultIds = new Map<string, number>();
-  const resultByRunPath = new Map<string, number>();
+  // Use the destination's indexed identifiers as the lookup tables. The
+  // importer only retains the current history row in JS.
+  const rootById = target.prepare(
+    "SELECT coalesce(json_extract(legacy_json, '$.root_path'), ?) AS root FROM libraries WHERE id=?",
+  );
+  const oldRoot = (id: string) =>
+    rootById.get(defaultRoot, id)?.root as string | undefined;
+  const archiveById = target.prepare(
+    "SELECT id,library_id FROM archives WHERE id=?",
+  );
+  const archiveByPath = target.prepare(
+    "SELECT id FROM archives WHERE library_id=? AND path=? ORDER BY rowid DESC LIMIT 1",
+  );
+  const runById = target.prepare("SELECT library_id FROM runs WHERE id=?");
   const archiveTable = kind === "python-v2" ? "converted_archives" : "archives";
   for (const row of sourceRows(source, tables, archiveTable)) {
     const library = text(row["library_id"], primary);
-    if (!libraryRoots.has(library))
+    const root = oldRoot(library);
+    if (root === undefined)
       throw new Error("Archive references a missing library");
-    const path = importedPath(row["path"], libraryRoots.get(library)!);
+    const path = importedPath(row["path"], root);
     const id = text(row["id"], randomUUID());
     const created = date(row["created_at"], row["converted_at"]);
     const lossy = Number(row["lossy_pages"] ?? 0) > 0;
-    insert(target, "archives", {
+    insert("archives", {
       id,
       library_id: library,
       path,
@@ -327,8 +339,6 @@ function importRecords(
       updated_at: date(row["updated_at"], row["converted_at"]),
       legacy_json: json(row),
     });
-    archives.set(text(row["id"], path), id);
-    byPath.set(library + "\0" + path, id);
     const review = text(row["review_status"]);
     // Rust v5 set "reviewed" for every clean conversion. Operator actions
     // have their own rows, imported separately even when no note was supplied.
@@ -341,7 +351,7 @@ function importRecords(
       row["reviewed_at"] ||
       row["dismissed_until_rescan"]
     )
-      insert(target, "issues", {
+      insert("issues", {
         archive_id: id,
         kind: "imported_review",
         message: "Imported archive decision requires a fresh review",
@@ -355,7 +365,7 @@ function importRecords(
         }),
       });
     if (kind === "python-v2" && row["error_message"])
-      insert(target, "issues", {
+      insert("issues", {
         archive_id: id,
         kind: "imported_issue",
         message: text(row["error_message"]),
@@ -370,10 +380,10 @@ function importRecords(
     const id = text(row["id"]);
     if (!id) throw new Error("Job history contains a missing identity");
     const library = text(row["library_id"], primary);
-    if (!libraryRoots.has(library))
+    if (oldRoot(library) === undefined)
       throw new Error("Job references a missing library");
     const status = text(row["status"], "imported");
-    insert(target, "runs", {
+    insert("runs", {
       id,
       library_id: library,
       source: "import",
@@ -398,21 +408,13 @@ function importRecords(
         row["error_message"] === undefined ? null : text(row["error_message"]),
       legacy_json: json(row),
     });
-    runIds.add(id);
   }
   const outcomeTable =
     kind === "rust-v5" ? "job_archive_outcomes" : "archive_results";
   for (const row of sourceRows(source, tables, outcomeTable)) {
     const run = text(row["job_id"] ?? row["run_id"]);
-    const archiveId = archives.get(text(row["archive_id"]));
-    const knownArchive = archiveId
-      ? target
-          .prepare("SELECT library_id FROM archives WHERE id=?")
-          .get(archiveId)
-      : undefined;
-    const knownRun = runIds.has(run)
-      ? target.prepare("SELECT library_id FROM runs WHERE id=?").get(run)
-      : undefined;
+    const knownArchive = archiveById.get(text(row["archive_id"]));
+    const knownRun = runById.get(run);
     const library = text(
       row["library_id"] ??
         knownArchive?.["library_id"] ??
@@ -421,11 +423,14 @@ function importRecords(
     );
     const path = importedPath(
       row["path"],
-      libraryRoots.get(library) ?? options.sourceRoot,
+      oldRoot(library) ?? options.sourceRoot,
     );
-    const archive = archiveId ?? byPath.get(library + "\0" + path);
-    const id = insert(target, "results", {
-      run_id: runIds.has(run) ? run : null,
+    const archive = knownArchive?.id ?? archiveByPath.get(library, path)?.id;
+    insert("results", {
+      // Rust pages reference the numeric outcome ID, including gaps left
+      // by pruned jobs. Python pages reference job plus archive or path.
+      id: kind === "rust-v5" ? number(row["id"]) : null,
+      run_id: knownRun ? run : null,
       archive_id: archive ?? null,
       path,
       outcome: text(row["outcome"] ?? row["status"], "unknown"),
@@ -439,41 +444,41 @@ function importRecords(
       created_at: date(row["created_at"], row["converted_at"]),
       details_json: json(row),
     });
-    resultIds.set(text(row["id"], String(id)), id);
-    resultByRunPath.set(run + "\0" + path, id);
   }
+  const byOutcome = target.prepare(
+    "SELECT id,archive_id,outcome FROM results WHERE id=?",
+  );
+  const byRunArchive = target.prepare(
+    "SELECT id,archive_id,outcome FROM results WHERE run_id=? AND archive_id=? ORDER BY id DESC LIMIT 1",
+  );
+  const byRunPath = target.prepare(
+    "SELECT id,archive_id,outcome FROM results WHERE run_id=? AND path=? ORDER BY id DESC LIMIT 1",
+  );
+  const protect = target.prepare(
+    "UPDATE archives SET lossy_state='lossy' WHERE id=?",
+  );
   const pageTable = kind === "rust-v5" ? "page_outcomes" : "page_decisions";
   for (const row of sourceRows(source, tables, pageTable)) {
     const entry = text(row["entry_path"]);
     if (!entry) throw new Error("Page history contains a missing entry path");
-    const sourceArchive = archives.get(text(row["archive_id"]));
-    const matched = sourceArchive
-      ? target
-          .prepare(
-            "SELECT id FROM results WHERE run_id=? AND archive_id=? ORDER BY id DESC LIMIT 1",
-          )
-          .get(text(row["job_id"]), sourceArchive)
-      : undefined;
-    const result =
-      kind === "rust-v5"
-        ? resultIds.get(text(row["job_outcome_id"]))
-        : matched
-          ? Number(matched["id"])
-          : resultByRunPath.get(
-              text(row["job_id"]) +
-                "\0" +
-                text(row["path"]).replaceAll("\\", "/"),
-            );
-    const resultRow = result
-      ? target
-          .prepare("SELECT archive_id,outcome FROM results WHERE id=?")
-          .get(result)
-      : undefined;
-    const archive =
-      archives.get(text(row["archive_id"])) ??
-      (resultRow?.["archive_id"] as string | undefined);
-    insert(target, "pages", {
-      result_id: result ?? null,
+    const sourceArchive = archiveById.get(text(row["archive_id"]))?.id;
+    const run = text(row["job_id"]);
+    let resultRow;
+    if (kind === "rust-v5") {
+      resultRow = byOutcome.get(number(row["job_outcome_id"]));
+    } else {
+      if (sourceArchive) resultRow = byRunArchive.get(run, sourceArchive);
+      if (!resultRow && row["path"]) {
+        const library = text(runById.get(run)?.library_id, primary);
+        resultRow = byRunPath.get(
+          run,
+          importedPath(row["path"], oldRoot(library) ?? options.sourceRoot),
+        );
+      }
+    }
+    const archive = sourceArchive ?? resultRow?.archive_id;
+    insert("pages", {
+      result_id: resultRow?.id ?? null,
       archive_id: archive ?? null,
       entry_path: entry,
       source_format:
@@ -495,17 +500,15 @@ function importRecords(
           text(resultRow["outcome"]).toLowerCase(),
         ))
     )
-      target
-        .prepare("UPDATE archives SET lossy_state='lossy' WHERE id=?")
-        .run(archive);
+      protect.run(archive);
   }
   for (const table of [
     kind === "rust-v5" ? "issues" : "archive_issues",
     "review_actions",
   ])
     for (const row of sourceRows(source, tables, table)) {
-      const archive = archives.get(text(row["archive_id"]));
-      insert(target, "issues", {
+      const archive = archiveById.get(text(row["archive_id"]))?.id;
+      insert("issues", {
         archive_id: archive ?? null,
         kind:
           table === "review_actions"
@@ -526,8 +529,8 @@ function importRecords(
     kind === "rust-v5" ? "library_snapshots" : "library_stat_snapshots";
   for (const row of sourceRows(source, tables, snapshotTable)) {
     const library = text(row["library_id"], primary);
-    insert(target, "snapshots", {
-      library_id: libraryRoots.has(library) ? library : null,
+    insert("snapshots", {
+      library_id: oldRoot(library) !== undefined ? library : null,
       recorded_at: date(row["recorded_at"]),
       archive_count: number(row["archive_count"]),
       current_bytes: number(row["current_bytes"]),
@@ -549,13 +552,14 @@ function importRecords(
       target.prepare("SELECT count(*) AS count FROM " + table).get()!["count"],
     );
   }
-  for (const library of libraryRoots.keys()) {
+  for (const row of target.prepare("SELECT id FROM libraries").iterate()) {
+    const library = String(row.id);
     const savings = target
       .prepare(
         "SELECT coalesce(sum(baseline_size-size),0) AS saved FROM archives WHERE library_id=? AND baseline_size IS NOT NULL AND size IS NOT NULL",
       )
       .get(library)!["saved"];
-    insert(target, "meta", {
+    insert("meta", {
       key: "imported_savings:" + library,
       value: json(Number(savings)),
     });
@@ -821,7 +825,7 @@ export async function migrate(
         transaction(target, () => {
           importRecords(snapshotDb, target!, kind, tables, options, report);
           verifyDatabase(target!);
-          insert(target!, "imports", {
+          inserter(target!)("imports", {
             digest: report.sourceDigest,
             source_path: sourcePath,
             source_kind: kind,
