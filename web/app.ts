@@ -1,5 +1,6 @@
 import { bindIssues, type Issue } from "./issues.ts";
 import { bindSettings } from "./settings.ts";
+import type { Progress } from "../src/worker.ts";
 import { chart } from "./charts.ts";
 import type { Point, Series } from "./charts.ts";
 
@@ -32,13 +33,7 @@ interface Overview {
   current: Run | null;
   previous: Run | null;
   queued: number;
-  progress: {
-    stage: string;
-    total: number;
-    checked: number;
-    fraction: number;
-    startedAt: number;
-  } | null;
+  progress: Progress | null;
   error: string | null;
 }
 interface ReviewEvent {
@@ -201,29 +196,43 @@ function archiveSummary(archive: Issue | Archive): string {
       : "No lossy restriction recorded";
   return archive.location + " · " + status + " · " + policy;
 }
+function progressDisplay(progress: Progress) {
+  const { scan, checked, total, startedAt } = progress;
+  if (scan) {
+    const { directories, found, indexed, skipped } = scan;
+    const folders = directories ? count(directories) + (directories === 1 ? " folder · " : " folders · ") : "";
+    return {
+      fraction: found ? (indexed + skipped) / found * 100 : 0,
+      detail: folders + count(found) + (found === 1 ? " archive found" : " archives found"),
+      counts: indexed || skipped ? count(indexed) + " indexed · " + count(skipped) + " skipped" : "",
+    };
+  }
+  const done = checked + progress.fraction;
+  let detail = "Estimating time remaining";
+  if (total && done >= 1) {
+    const remaining = (Date.now() - startedAt) / 1000 / done * Math.max(0, total - done);
+    detail = remaining < 60 ? "Less than a minute remaining"
+      : "About " + Math.ceil(remaining / 60) + " min remaining";
+  }
+  return {
+    fraction: total ? Math.min(100, done / total * 100) : 0,
+    detail,
+    counts: total ? count(checked) + " of " + count(total) + " complete" : "",
+  };
+}
+
 function renderOverview(data: Overview) {
   overview = data;
   $("library-name").textContent = data.library.name;
   const progress = data.progress,
     current = data.current;
   let stage = "Ready to convert",
-    eta = "",
+    detail = "",
+    counts = "",
     fraction = 0;
   if (current && progress) {
     stage = current.status === "stopping" ? "Stopping safely" : progress.stage;
-    const done = progress.checked + progress.fraction;
-    fraction = progress.total
-      ? Math.min(100, (done / progress.total) * 100)
-      : 0;
-    if (progress.total && done >= 1) {
-      const remaining =
-        ((Date.now() - progress.startedAt) / 1000 / done) *
-        Math.max(0, progress.total - done);
-      eta =
-        remaining < 60
-          ? "Less than a minute remaining"
-          : "About " + Math.ceil(remaining / 60) + " min remaining";
-    } else eta = "Estimating time remaining";
+    ({ fraction, detail, counts } = progressDisplay(progress));
   } else if (!data.library.enabled) {
     stage = "Library paused";
   } else if (data.queued) {
@@ -244,17 +253,12 @@ function renderOverview(data: Overview) {
         : 0;
   }
   $("stage").textContent = stage;
-  $("eta").textContent = eta;
-  $("run-count").textContent = progress?.total
-    ? " · " +
-      count(progress.checked) +
-      " of " +
-      count(progress.total) +
-      " complete"
-    : data.queued
-      ? " · " + data.queued + " queued"
-      : "";
-  $<HTMLProgressElement>("progress").value = fraction;
+  $("eta").textContent = detail;
+  if (!counts && data.queued) counts = count(data.queued) + " queued";
+  $("run-count").textContent = counts ? " · " + counts : "";
+  const bar = $<HTMLProgressElement>("progress");
+  bar.setAttribute("aria-label", progress?.scan ? "Archives scanned" : "Archives processed");
+  bar.value = fraction;
   const button = $<HTMLButtonElement>("run-button");
   button.textContent = current ? "Stop" : "Start";
   button.disabled =

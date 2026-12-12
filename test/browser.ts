@@ -220,6 +220,38 @@ test("authenticated browser shows accurate history, navigable trends and valid r
   }
 });
 
+test("the overview separates discovery, indexed and skipped files from conversion ETA", async (t) => {
+  const { db, worker, library, connect } = await fixture(t);
+  db.prepare(`
+    INSERT INTO runs(id,library_id,source,status,policy_json,queued_at)
+      VALUES('scan',?,'manual','running','{}',?)
+  `).run(library.id, now());
+  worker.current = {
+    runId: "scan", stage: "Scanning library", total: 0, checked: 0, fraction: 0,
+    startedAt: Date.now(), scan: { found: 8, directories: 3, indexed: 0, skipped: 0 },
+  };
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    assert.equal(await page.locator("#eta").innerText(), "3 folders · 8 archives found");
+    worker.current.stage = "Indexing archives";
+    worker.current.scan = { found: 8, directories: 3, indexed: 3, skipped: 1 };
+    await page.getByText(/3 indexed · 1 skipped/).waitFor();
+    assert.equal(await page.locator("#progress").getAttribute("value"), "50");
+    assert.equal(await page.locator("#eta").innerText(), "3 folders · 8 archives found");
+    delete worker.current.scan;
+    worker.current.stage = "Converting images";
+    worker.current.total = 4;
+    worker.current.checked = 1;
+    await page.getByText(/1 of 4 complete/).waitFor();
+    assert.equal(await page.locator("#progress").getAttribute("value"), "25");
+    assert.match(await page.locator("#eta").innerText(), /remaining/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("renaming from a stale Library form leaves a paused lossy queue untouched", async (t) => {
   const { db, config, connect, library } = await fixture(t);
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
