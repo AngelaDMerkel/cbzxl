@@ -73,6 +73,20 @@ export async function syncFile(path: string): Promise<void> {
     await handle.close();
   }
 }
+// Persist the entire path back to the library root. A previous attempt may
+// have created these directories and failed before syncing their parents.
+export async function syncArchivePath(
+  path: string,
+  archivePath: string,
+): Promise<void> {
+  await syncFile(path);
+  const depth = relativePath(archivePath).split("/").length;
+  let current = path;
+  for (let i = 0; i < depth; i++) {
+    current = dirname(current);
+    await syncDirectory(current);
+  }
+}
 export async function atomicJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temporary = path + "." + randomUUID() + ".tmp";

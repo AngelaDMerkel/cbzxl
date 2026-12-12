@@ -13,6 +13,7 @@ import {
   identity,
   safePath,
   sameIdentity,
+  syncArchivePath,
   syncDirectory,
   syncFile,
 } from "./files.ts";
@@ -137,8 +138,8 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
       throw new Error("Verified temporary output is missing or changed");
     if (inplace) await fs.rename(transfer.temporary_path, transfer.target_path);
     else await fs.link(transfer.temporary_path, transfer.target_path);
-    await syncDirectory(dirname(transfer.target_path));
   }
+  await syncArchivePath(transfer.target_path, payload.outcome.path);
   if ((await hashFile(transfer.target_path)) !== transfer.target_hash)
     throw new Error("Published output verification failed");
   const publishedIdentity = await identity(transfer.target_path);
