@@ -20,7 +20,14 @@ import { convertPage } from "./codec.ts";
 import type { Tools } from "./codec.ts";
 import { contains, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
-import { hashFile, identity, safePath, sameIdentity } from "./files.ts";
+import {
+  hashFile,
+  identity,
+  inspectPath,
+  safePath,
+  sameIdentity,
+  type Identity,
+} from "./files.ts";
 import { json, now, transaction } from "./database.ts";
 import {
   activeLibrary,
@@ -57,7 +64,28 @@ interface Discovered {
   location: Location;
   absolute: string;
 }
+type Inspection =
+  | { cached: Archive }
+  | {
+      stored: Archive | undefined;
+      stamp: Identity;
+      fingerprint: string;
+      legacy: "unknown" | "lossy" | undefined;
+    };
 const imageName = /\.(jpe?g|png|tiff?|bmp|jxl|webp|gif|avif|heic|jp2)$/i;
+
+// Only file and path errors are recoverable. Database or programming errors
+// must interrupt the scan, not get recorded as ordinary per-archive delays.
+function isInputError(error: unknown): boolean {
+  return (
+    error instanceof ArchiveError ||
+    (error instanceof Error &&
+      (/^E[A-Z]+$/.test((error as NodeJS.ErrnoException).code ?? "") ||
+        /relative path|regular file|symbolic link|Archive path/.test(
+          error.message,
+        )))
+  );
+}
 
 export class Worker {
   db: DatabaseSync;
@@ -248,15 +276,15 @@ export class Worker {
     );
   }
 
-  private async index(
+  private async inspect(
     library: Library,
     file: Discovered,
     signal: AbortSignal,
-  ): Promise<{ archive: Archive; changed: boolean }> {
+  ): Promise<Inspection> {
     const root =
       file.location === "source" ? this.config.source : this.config.converted!;
-    const path = await safePath(root, file.path);
-    const stamp = await identity(path);
+    const { path, stamp } = await inspectPath(root, file.path);
+    signal.throwIfAborted();
     this.checkSize(stamp.size);
     const stored = archiveAt(this.db, library.id, file.location, file.path);
     if (
@@ -264,7 +292,7 @@ export class Worker {
       stored.status !== "offline" &&
       sameIdentity(JSON.parse(stored.identity_json), stamp)
     )
-      return { archive: stored, changed: false };
+      return { cached: stored };
     const fingerprint = await hashFile(path, signal);
     const legacy = await legacyProtection(
       this.db,
@@ -275,7 +303,12 @@ export class Worker {
       signal,
     );
     await unchanged(path, stamp, fingerprint, signal);
-    signal.throwIfAborted();
+    return { stored, stamp, fingerprint, legacy };
+  }
+
+  private index(library: Library, file: Discovered, result: Inspection) {
+    if ("cached" in result) return { archive: result.cached, changed: false };
+    const { stored, stamp, fingerprint, legacy } = result;
     if (
       stored &&
       (stored.fingerprint === fingerprint ||
@@ -310,35 +343,33 @@ export class Worker {
     );
     const protection = inherited === "lossy" ? "lossy" : (legacy ?? inherited);
     const id = randomUUID();
-    transaction(this.db, () => {
-      if (stored)
-        this.db
-          .prepare(
-            "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
-          )
-          .run(now(), stored.id);
+    if (stored)
       this.db
         .prepare(
-          "INSERT INTO archives(id,library_id,path,location,status,baseline_size,size,fingerprint,identity_json,mtime_ms,lossy_state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
         )
-        .run(
-          id,
-          library.id,
-          file.path,
-          file.location,
-          "new",
-          file.location === "source" ? stamp.size : null,
-          stamp.size,
-          fingerprint,
-          json(stamp),
-          Number(stamp.mtime) / 1e6,
-          file.location === "converted" && protection === "unprocessed"
-            ? "unknown"
-            : protection,
-          now(),
-          now(),
-        );
-    });
+        .run(now(), stored.id);
+    this.db
+      .prepare(
+        "INSERT INTO archives(id,library_id,path,location,status,baseline_size,size,fingerprint,identity_json,mtime_ms,lossy_state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      )
+      .run(
+        id,
+        library.id,
+        file.path,
+        file.location,
+        "new",
+        file.location === "source" ? stamp.size : null,
+        stamp.size,
+        fingerprint,
+        json(stamp),
+        Number(stamp.mtime) / 1e6,
+        file.location === "converted" && protection === "unprocessed"
+          ? "unknown"
+          : protection,
+        now(),
+        now(),
+      );
     return { archive: archiveById(this.db, id)!, changed: true };
   }
 
@@ -364,54 +395,52 @@ export class Worker {
       file.path,
     );
     const id = existing?.id ?? randomUUID();
-    transaction(this.db, () => {
-      if (!existing) {
-        const inherited = inheritedProtection(
-          this.db,
-          run.library_id,
-          file.path,
-          "",
-        );
-        this.db
-          .prepare(
-            `INSERT INTO archives
+    if (!existing) {
+      const inherited = inheritedProtection(
+        this.db,
+        run.library_id,
+        file.path,
+        "",
+      );
+      this.db
+        .prepare(
+          `INSERT INTO archives
           (id,library_id,path,location,status,lossy_state,created_at,updated_at)
           VALUES (?,?,?,?,'deferred',?,?,?)`,
-          )
-          .run(
-            id,
-            run.library_id,
-            file.path,
-            file.location,
-            file.location === "converted" && inherited === "unprocessed"
-              ? "unknown"
-              : inherited,
-            now(),
-            now(),
-          );
-      } else {
-        this.db
-          .prepare(
-            "UPDATE archives SET status='deferred',updated_at=? WHERE id=?",
-          )
-          .run(now(), id);
-      }
-      recordOutcome(this.db, {
-        runId: run.id,
-        archiveId: id,
-        path: file.path,
-        outcome: "deferred",
-        mode: null,
-        sourceSize: existing?.size ?? 0,
-        finalSize: existing?.size ?? 0,
-        bytesSaved: 0,
-        pages: [],
-        error: error instanceof Error ? error.message : String(error),
-        kind:
-          error instanceof ArchiveError && error.kind === "resource"
-            ? "resource_limit"
-            : "source_changed",
-      });
+        )
+        .run(
+          id,
+          run.library_id,
+          file.path,
+          file.location,
+          file.location === "converted" && inherited === "unprocessed"
+            ? "unknown"
+            : inherited,
+          now(),
+          now(),
+        );
+    } else {
+      this.db
+        .prepare(
+          "UPDATE archives SET status='deferred',updated_at=? WHERE id=?",
+        )
+        .run(now(), id);
+    }
+    recordOutcome(this.db, {
+      runId: run.id,
+      archiveId: id,
+      path: file.path,
+      outcome: "deferred",
+      mode: null,
+      sourceSize: existing?.size ?? 0,
+      finalSize: existing?.size ?? 0,
+      bytesSaved: 0,
+      pages: [],
+      error: error instanceof Error ? error.message : String(error),
+      kind:
+        error instanceof ArchiveError && error.kind === "resource"
+          ? "resource_limit"
+          : "source_changed",
     });
     return id;
   }
@@ -427,51 +456,48 @@ export class Worker {
     const blocked = await recoverTransfers(this.db, this.config);
     const files = await this.discover(signal),
       seen = new Set<string>();
-    const candidates: Archive[] = [];
+    const candidates: string[] = [];
     let deferred = 0;
     const progress = this.current!;
     const scan = progress.scan!;
     progress.stage = "Indexing archives";
-    for (const [i, file] of files.entries()) {
+    // Overlap slow filesystem requests, then write in discovery order. Keep
+    // transactions short and never hold one over asynchronous I/O. Settle the
+    // entire batch before cancellation, shutdown or the next queue claim.
+    const batchSize = Math.min(this.config.threads, 4);
+    for (let i = 0; i < files.length; i += batchSize) {
       signal.throwIfAborted();
-      scan.indexed = i;
-      if (blocked.has(file.absolute)) continue;
-      let indexed;
-      try {
-        indexed = await this.index(library, file, signal);
-      } catch (error) {
-        signal.throwIfAborted();
-        // Do not turn storage faults, bad schema or programming errors into
-        // ordinary per-file deferrals.
-        if (
-          !(error instanceof ArchiveError) &&
-          !(
-            error instanceof Error &&
-            (/^E[A-Z]+$/.test((error as NodeJS.ErrnoException).code ?? "") ||
-              /relative path|regular file|symbolic link|Archive path/.test(
-                error.message,
-              ))
-          )
-        )
-          throw error;
-        seen.add(this.defer(run, file, error));
-        deferred++;
-        continue;
-      }
-      seen.add(indexed.archive.id);
-      const eligible = run.archive_id
-        ? indexed.archive.id === run.archive_id
-        : file.location === "source"
-          ? run.scope === "all" ||
-            indexed.changed ||
-            !["optimized", "retained", "unchanged"].includes(
-              indexed.archive.status,
-            )
-          : indexed.changed || !indexed.archive.format_counts;
-      if (eligible) candidates.push(indexed.archive);
+      const batch = files
+        .slice(i, i + batchSize)
+        .filter((file) => !blocked.has(file.absolute));
+      const results = await Promise.allSettled(
+        batch.map((file) => this.inspect(library, file, signal)),
+      );
+      signal.throwIfAborted();
+      transaction(this.db, () => {
+        for (const [j, result] of results.entries()) {
+          const file = batch[j]!;
+          if (result.status === "rejected") {
+            if (!isInputError(result.reason)) throw result.reason;
+            seen.add(this.defer(run, file, result.reason));
+            deferred++;
+            continue;
+          }
+          const { archive, changed } = this.index(library, file, result.value);
+          seen.add(archive.id);
+          const eligible = run.archive_id
+            ? archive.id === run.archive_id
+            : file.location === "source"
+              ? run.scope === "all" ||
+                changed ||
+                !["optimized", "retained", "unchanged"].includes(archive.status)
+              : changed || !archive.format_counts;
+          if (eligible) candidates.push(archive.id);
+        }
+      });
+      scan.indexed = Math.min(i + batchSize, files.length);
     }
     signal.throwIfAborted();
-    scan.indexed = files.length;
     progress.stage = "Checking library history";
     transaction(this.db, () => {
       for (const row of this.db
@@ -513,10 +539,10 @@ export class Worker {
     progress.startedAt = Date.now();
     progress.checked = deferred;
     progress.total = candidates.length + deferred;
-    for (const archive of candidates) {
+    for (const id of candidates) {
       signal.throwIfAborted();
       this.current!.fraction = 0;
-      await this.process(run, archiveById(this.db, archive.id)!, signal);
+      await this.process(run, archiveById(this.db, id)!, signal);
       this.current!.checked = Number(
         this.db.prepare("SELECT checked FROM runs WHERE id=?").get(run.id)![
           "checked"
@@ -548,13 +574,12 @@ export class Worker {
         : this.config.converted!;
     let source, sourceIdentity, sourceHash;
     try {
-      source = await safePath(root, archive.path);
-      sourceIdentity = await identity(source);
+      ({ path: source, stamp: sourceIdentity } = await inspectPath(root, archive.path));
       this.checkSize(sourceIdentity.size);
       sourceHash = await hashFile(source, signal);
     } catch (error) {
       signal.throwIfAborted();
-      this.defer(run, archive, error);
+      transaction(this.db, () => this.defer(run, archive, error));
       return;
     }
     const outcome: Outcome = {

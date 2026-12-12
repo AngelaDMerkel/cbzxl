@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,6 +12,7 @@ import {
   prepareDirectories,
 } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
+import { hashFile } from "../src/files.ts";
 import { activeLibrary, enqueue, totals } from "../src/library.ts";
 import { Worker, type Progress } from "../src/worker.ts";
 
@@ -110,6 +112,61 @@ test("cancelling on the final index read leaves no snapshot or conversion", asyn
   assert.equal(worker.current, null);
   assert.equal(db.prepare("SELECT count(*) n FROM snapshots").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM results").get()?.n, 0);
+});
+
+test("overlapping reads stay bounded and retain ordered processing and cache hits", async (t) => {
+  const { config, run, worker, db, library } = await fixture(t);
+  config.threads = 2;
+  const files = ["a.cbz", "b.cbz", "c.cbz", "d.cbz", "e.cbz"];
+  for (const path of files) await writeArchive(join(config.source, path), [], "");
+  const { realpath, open } = fs;
+  let active = 0, peak = 0, reads = 0;
+  fs.realpath = async (...args) => {
+    if (worker.current?.scan && args[0] === config.source) {
+      // Every I/O request in the current batch can start before the next
+      // microtask. No timers or real filesystem timings are needed here.
+      active++;
+      peak = Math.max(active, peak);
+      await Promise.resolve();
+      active--;
+    }
+    return Reflect.apply(realpath, fs, args);
+  };
+  fs.open = async (...args) => {
+    if (worker.current?.scan) {
+      assert.equal(db.isTransaction, false);
+      reads++;
+    }
+    return open(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run()).status, "succeeded");
+    assert.equal(peak, 2);
+    assert.ok(reads > 0);
+    assert.deepEqual(
+      db.prepare("SELECT path FROM results ORDER BY id").all().map((r) => r.path),
+      files,
+    );
+    reads = 0;
+    const id = enqueue(db, library, parsePolicy({}), "changed");
+    worker.wake();
+    await worker.idle();
+    assert.equal(db.prepare("SELECT found FROM runs WHERE id=?").get(id)?.found, 0);
+    assert.equal(reads, 0);
+  } finally {
+    Object.assign(fs, { realpath, open });
+    syncBuiltinESMExports();
+  }
+});
+
+test("sequential hash reads include the last partial buffer exactly once", async (t) => {
+  const { config } = await fixture(t);
+  const file = join(config.source, "large.cbz");
+  const data = Buffer.alloc(1024 * 1024 + 313, 9);
+  data.writeUInt32LE(1234, data.length - 4);
+  await fs.writeFile(file, data);
+  assert.equal(await hashFile(file), createHash("sha256").update(data).digest("hex"));
 });
 
 test("a file changing while indexed does not stop an unrelated lossless conversion run", async (t) => {
