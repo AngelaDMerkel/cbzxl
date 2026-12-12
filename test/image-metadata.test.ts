@@ -4,19 +4,23 @@ import { imageMetadata } from "../scripts/image-metadata.ts";
 
 test("only main pushes and matching published releases get immutable tags", () => {
   const sha = "1".repeat(40);
-  for (const event of ["pull_request", "workflow_dispatch", "schedule"])
-    assert.equal(
-      imageMetadata("6.0.0", sha, event, "refs/heads/main").immutable,
-      "",
-    );
-  assert.equal(
-    imageMetadata("6.0.0", sha, "push", "refs/heads/main").immutable,
-    "sha-" + sha,
-  );
-  assert.equal(
-    imageMetadata("6.0.0", sha, "push", "refs/heads/topic").immutable,
-    "",
-  );
+  const checksOnly = { version: "", immutable: "", stable: false };
+  for (const [event, ref] of [
+    ["pull_request", "refs/pull/5/merge"],
+    ["pull_request", "refs/heads/main"],
+    ["workflow_dispatch", "refs/heads/main"],
+    ["workflow_dispatch", "refs/heads/topic"],
+    ["schedule", "refs/heads/main"],
+    ["push", "refs/heads/topic"],
+    ["push", "refs/tags/v6.0.0"],
+  ] as const) {
+    assert.deepEqual(imageMetadata("6.0.0", sha, event, ref), checksOnly);
+  }
+  assert.deepEqual(imageMetadata("6.0.0", sha, "push", "refs/heads/main"), {
+    version: "6.0.0-main." + sha,
+    immutable: "sha-" + sha,
+    stable: false,
+  });
   const publish = (
     version: string,
     tag: string,
