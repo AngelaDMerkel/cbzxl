@@ -27,9 +27,9 @@ docker compose up --build -d cbzxl
 ```
 
 Open [localhost:5000](http://localhost:5000). Compose binds to loopback by
-default. Set `API_TOKEN` before sharing access; terminate HTTPS at your reverse
-proxy. [Container operations](docs/containers.md) explains mounts and resource
-limits.
+default. Before sharing access, configure `API_TOKEN`, list the proxy hostname
+in `ALLOWED_HOSTS` and terminate HTTPS at the proxy. See [container operations](docs/containers.md)
+for mounts, resource limits and the pull-only GHCR deployment option.
 
 With only `SOURCE_DIR`, optimized results replace their source in place.
 Defining `CONVERTED_DIR` sends only verified, smaller archives there, preserving
@@ -42,13 +42,14 @@ Encoder failures and uncertain history retain the source for review.
 
 Stop the old application and follow [the migration guide](docs/migration.md).
 The separate migration container supports a dry run, verifies the imported
-database and report, and removes the old database after success. Docker removes
-the one-shot container with `--rm`. The new application never silently imports
-or overwrites a legacy database.
+database and report, and keeps the old database by default. Explicit cleanup
+requires `--remove-source` and exclusive offline access. Keep an independent
+backup. The [v5 upgrade and rollback procedure](docs/migration.md#upgrade-the-v5-compose-named-volume)
+covers the previous named volume, paths, API token and health check.
 
 ## Run natively
 
-Install Node 24.22.3, pnpm 11.25.0, libjxl's `cjxl` and `djxl` tools (tested with
+Install Node 24.22.3 or newer in the 24.x series, pnpm 11.25.0, libjxl's `cjxl` and `djxl` tools (tested with
 0.11.2), and ImageMagick 7. Set the paths in `.env` to local directories:
 
 ```dotenv
@@ -74,11 +75,15 @@ directories, and native tools without starting a server.
 pnpm check
 pnpm test
 pnpm build
+pnpm exec playwright install chromium
+node test/browser.ts
 ```
 
 Tests use disposable databases and generated images, including real codec
 round trips and interrupted publication. CI runs the Linux suite and both
-container smoke tests on AMD64 and ARM64.
+container smoke tests on AMD64 and ARM64. It rehearses the v5 upgrade and
+tests the browser on AMD64. The [release guide](docs/containers.md#releasing-both-images)
+describes the publication gates and the separate application and migration packages.
 
 This version processes local CBZ files with ordinary stored/deflated ZIP
 entries. Encrypted archives, unsupported ZIP compression, and multi-frame images

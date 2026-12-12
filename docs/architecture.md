@@ -1,15 +1,17 @@
 # Architecture
 
 CBZXL is one Node 24 process with native HTTP and SQLite, a sequential async
-worker, and browser-native TypeScript. The two runtime packages read and write
-ZIP archives. ImageMagick prepares and verifies pixels; libjxl performs encoding
-and decoding. The browser bundle has no runtime dependencies.
+worker, and browser-native TypeScript. Yauzl and yazl read and write ZIP
+archives. The legacy matcher uses @noble/hashes for BLAKE2b and BLAKE3.
+ImageMagick prepares and verifies pixels. Libjxl encodes and decodes pages.
+The browser bundle has no runtime dependencies.
 
 | Module | Responsibility |
 | --- | --- |
 | `config.ts`, `files.ts` | Environment validation, path boundaries, file identities, hashes, durable writes. |
 | `database.ts`, `schema.sql` | Exclusive ownership, transactions, schema and integrity checks. |
 | `library.ts` | Job queue, archive identity/history, review records, totals, dated snapshots. |
+| `legacy-fingerprints.ts` | Match Python and Rust ZIP signatures across moves. |
 | `archive.ts` | ZIP paths, resource limits, CRC checks, reconstruction and byte verification. |
 | `codec.ts` | Supported format adapters, bounded child processes, lossless/colour verification. |
 | `worker.ts` | Discovery, policy enforcement, cancellation and orchestration. |
@@ -69,7 +71,10 @@ The scratch cleanup at startup removes only marked application workspaces.
 
 Accepted lossy or uncertain history is a separate archive protection state.
 After discovery, matching fingerprints share the strongest recorded protection
-before conversion starts, including evidence imported without a fingerprint.
+before conversion starts. A new path matching an unresolved, same-library
+import by size alone stays protected as uncertain if no usable signature
+exists. This can conservatively block an unrelated book of the same size.
+Two new duplicates alone do not establish uncertain history.
 Policy changes and review notes do not reset it. Replaced path generations
 inherit conservative protection. Failed attempts and rejected candidates do not
 establish accepted lossy history. The initial UI deliberately has no override
@@ -77,8 +82,8 @@ for this protection.
 
 Issues accumulate until explicitly reviewed with a note. A successful retry
 does not dismiss them. Imported reviews are historical context and require a new
-review. Snapshots preserve genuine measurement dates; daily chart aggregation
-chooses a recorded point rather than manufacturing interpolated inventory.
+review. New review and reopen events retain every note. Incomplete scans
+do not publish snapshots. Daily aggregation picks the last measured time in UTC.
 
 ## API
 
@@ -88,7 +93,8 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 
 | Method/path | Purpose |
 | --- | --- |
-| `GET /health` | Process readiness; no library details. |
+| `GET /health` | Worker readiness, HTTP 503 on a stalled queue or shutdown. |
+| `GET /live` | HTTP process liveness. |
 | `GET /api/overview` | Current/previous run, queue length and library totals. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
 | `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
@@ -96,6 +102,7 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
 | `GET /api/issues?state=needs_review` | Accumulated review list; `all` includes reviewed records. |
+| `GET /api/issues/:id` | Review item and its paginated decision history. |
 | `PATCH /api/issues/:id` | Set `reviewed`/`needs_review` with a required `note`; never changes protection. |
 | `GET /api/archives/:id` | Archive evidence, paginated result and page history. |
 
