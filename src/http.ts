@@ -288,6 +288,7 @@ export function applicationServer(
         const policy = parsePolicy(
           input.policy ?? {},
           setting<number>(db, "effort", config.effort),
+          config.threads,
         );
         const scope = input.scope ?? "changed";
         if (scope !== "changed" && scope !== "all")

@@ -57,12 +57,14 @@ for (const format of ["BMP", "TIFF"] as const) {
   });
 }
 
-test("native tools receive only codec settings and honor resource limits throughout", async (t) => {
+test("all native tools honor a reduced per-run CPU limit without changing the defaults", async (t) => {
   const { entry, output, policy, config, tools } = await fixture(t, "BMP");
   const calls = t.mock.method(childProcess, "spawn");
   syncBuiltinESMExports();
   try {
-    const conversion = await convertPage(entry, output, policy, tools, config);
+    const limits = { ...config, threads: 2 };
+    const conversion = await convertPage(entry, output, { ...policy, threads: 1 }, tools, limits);
+    assert.equal(limits.threads, 2);
     assert.equal(conversion.result.outcome, "converted");
     const observed = new Set<string>();
     for (const call of calls.mock.calls) {

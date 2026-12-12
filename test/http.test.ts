@@ -17,6 +17,7 @@ test("HTTP authenticates, rejects cross-origin writes, validates jobs, and retai
       SCRATCH_DIR: join(dir, "work"),
       DB_PATH: join(dir, "db.sqlite3"),
       API_TOKEN: "fixture-token",
+      CPU_LIMIT: "2",
     });
   await mkdir(config.source);
   await mkdir(config.scratch);
@@ -102,6 +103,23 @@ test("HTTP authenticates, rejects cross-origin writes, validates jobs, and retai
       data.previous.policy_json,
       '{"mode":"lossless","effort":7,"distance":0}',
     );
+    for (const [threads, expected] of [[3, 400], [1, 202]] as const) {
+      const response = await fetch(base + "/api/runs", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ scope: "all", policy: { effort: 4, threads } }),
+      });
+      assert.equal(response.status, expected);
+      if (expected === 202) {
+        const { id } = await response.json();
+        await worker.idle();
+        const run = db.prepare("SELECT scope,policy_json FROM runs WHERE id=?").get(id)!;
+        assert.equal(run.scope, "all");
+        assert.deepEqual(JSON.parse(String(run.policy_json)), {
+          mode: "lossless", effort: 4, distance: 0, threads: 1,
+        });
+      }
+    }
     db.prepare(
       "INSERT INTO archives(id,library_id,path,lossy_state,created_at,updated_at) VALUES (?,?,?,?,?,?)",
     ).run("protected", library.id, "book.cbz", "lossy", now(), now());
