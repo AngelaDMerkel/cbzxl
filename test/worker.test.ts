@@ -576,15 +576,15 @@ test("lossy protection survives retries and only an accepted conversion establis
 test("interrupted destination publication recovers exactly once and rejects a changed source", async () => {
   for (const changed of [false, true]) {
     const f = await fixture(true);
-    const originalUnlink = fs.unlink;
+    const originalRename = fs.rename;
     try {
       const source = await f.book("book.cbz");
-      fs.unlink = async (path) => {
+      fs.rename = async (path, destination) => {
         if (String(path) === source)
           throw Object.assign(new Error("simulated removal failure"), {
             code: "EACCES",
           });
-        return originalUnlink(path);
+        return originalRename(path, destination);
       };
       const run = await f.run();
       assert.equal(run["status"], "interrupted");
@@ -595,7 +595,7 @@ test("interrupted destination publication recovers exactly once and rejects a ch
         f.db.prepare("SELECT count(*) AS n FROM transfers").get()!["n"],
         1,
       );
-      fs.unlink = originalUnlink;
+      fs.rename = originalRename;
       if (changed) await fs.appendFile(source, "changed");
       const blocked = await recoverTransfers(f.db, f.config);
       if (changed) {
@@ -621,7 +621,7 @@ test("interrupted destination publication recovers exactly once and rejects a ch
       }
       verifyDatabase(f.db);
     } finally {
-      fs.unlink = originalUnlink;
+      fs.rename = originalRename;
       await f.close();
     }
   }

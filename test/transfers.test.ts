@@ -1,13 +1,15 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, { type FileHandle } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeArchive } from "../src/archive.ts";
 import { findTools } from "../src/codec.ts";
 import { configFromEnv, parsePolicy, prepareDirectories } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
-import { exists } from "../src/files.ts";
+import { exists, hashFile } from "../src/files.ts";
 import { activeLibrary, enqueue } from "../src/library.ts";
 import { recoverTransfers } from "../src/transfers.ts";
 import { Worker } from "../src/worker.ts";
@@ -16,7 +18,6 @@ const invalid = "Synthetic invalid CBZ for quarantine";
 
 async function fixture(t: TestContext, converted = false) {
   const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-transfer-test-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(join(root, "source", "series"), { recursive: true });
   const config = await prepareDirectories(
     configFromEnv({
@@ -36,6 +37,7 @@ async function fixture(t: TestContext, converted = false) {
   t.after(async () => {
     await worker.close();
     db.close();
+    await fs.rm(root, { recursive: true, force: true });
   });
   await worker.initialize();
   async function run() {
@@ -44,8 +46,27 @@ async function fixture(t: TestContext, converted = false) {
     await worker.idle();
     return db.prepare("SELECT * FROM runs WHERE id=?").get(id)!;
   }
+  async function book(path: string, edition = "Original") {
+    const page = join(root, "page.bmp");
+    execFileSync(tools.imagemagick, [
+      "-size", "256x256", "gradient:blue-white", "-depth", "8", page,
+    ]);
+    await writeArchive(path, [{
+      name: "page.bmp",
+      path: page,
+      directory: false,
+      size: (await fs.stat(page)).size,
+      hash: await hashFile(page),
+      format: "BMP",
+      mtime: new Date(),
+      mode: 0o100644,
+      compressed: false,
+      comment: "",
+    }], edition);
+    return hashFile(path);
+  }
   return {
-    root, config, db, tools, run,
+    root, config, db, book, run,
     source: join(config.source, "series/book.cbz"),
     target: join(config.converted ?? config.quarantine!, "series/book.cbz"),
   };
@@ -148,4 +169,174 @@ test("recovery resolves prior quarantine collisions after source and staging rem
   assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
   assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "missing");
   assert.equal(await fs.readFile(target, "utf8"), invalid);
+});
+
+test("in-place publication preserves an edition arriving during staged verification", async (t) => {
+  const { root, db, book, source, run } = await fixture(t);
+  await book(source);
+  const replacement = join(root, "replacement.cbz");
+  const replacementHash = await book(replacement, "New edition");
+  let replaced = false;
+  const result = await duringOpen(async (path) => {
+    if (!replaced && path.endsWith(".tmp") &&
+        db.prepare("SELECT 1 FROM transfers WHERE state='prepared'").get()) {
+      replaced = true;
+      await fs.rename(replacement, source);
+    }
+  }, run);
+  assert.ok(replaced);
+  assert.equal(await hashFile(source), replacementHash);
+  assert.equal(result.optimized, 0);
+});
+
+test("an edition arriving at the instant of the move is restored and never credited", async (t) => {
+  const { root, config, db, book, source, run } = await fixture(t);
+  await book(source);
+  const replacement = join(root, "replacement.cbz");
+  const replacementHash = await book(replacement, "New edition");
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (from: string, to: string) => {
+    if (from === source) await rename(replacement, source);
+    await rename(from, to);
+  });
+  assert.equal((await run()).optimized, 0);
+  assert.equal(await hashFile(source), replacementHash);
+  assert.ok((await recoverTransfers(db, config)).has(source));
+  assert.equal(await hashFile(source), replacementHash);
+});
+
+for (const competing of [false, true]) {
+  test(`interruption after moving the original, competing new source ${competing}`, async (t) => {
+    const { config, db, book, source, run } = await fixture(t);
+    const sourceHash = await book(source);
+    const link = fs.link;
+    const mock = t.mock.method(fs, "link", async (from: string, to: string) => {
+      if (to === source) {
+        if (competing) await fs.writeFile(source, "New edition", { flag: "wx" });
+        else throw new Error("Simulated interruption before publication");
+      }
+      await link(from, to);
+    });
+    assert.equal((await run()).optimized, 0);
+    mock.mock.restore();
+    const payload = db.prepare("SELECT payload_json FROM transfers").get()!;
+    const directory = JSON.parse(String(payload.payload_json)).holding.path;
+    assert.equal(await hashFile(join(directory, "original")), sourceHash);
+    const blocked = await recoverTransfers(db, config);
+    if (competing) {
+      assert.ok(blocked.has(source));
+      assert.equal(await fs.readFile(source, "utf8"), "New edition");
+      assert.equal(await hashFile(join(directory, "original")), sourceHash);
+    } else {
+      assert.equal(blocked.size, 0);
+      assert.notEqual(await hashFile(source), sourceHash);
+      assert.equal(await exists(directory), false);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+    }
+  });
+}
+
+for (const converted of [false, true]) {
+  for (const replace of [false, true]) {
+    test(`${converted ? "conversion" : "quarantine"} preserves the source if the target is ${replace ? "replaced" : "removed"} during its final hash`, async (t) => {
+      const { config, db, book, source, target, run } = await fixture(t, converted);
+      if (converted) await book(source);
+      else await fs.writeFile(source, invalid);
+      const original = await hashFile(source);
+      let removed = false;
+      const result = await duringOpen(async (path) => {
+        if (!removed && path === source &&
+            db.prepare("SELECT 1 FROM transfers WHERE state='published'").get()) {
+          removed = true;
+          await fs.unlink(target);
+          if (replace) await fs.writeFile(target, "New file", { flag: "wx" });
+        }
+      }, run);
+      assert.ok(removed);
+      assert.equal(result.status, "interrupted");
+      assert.equal(await hashFile(source), original);
+      const transfer = db.prepare("SELECT * FROM transfers").get()!;
+      assert.equal(await hashFile(String(transfer.temporary_path)), transfer.target_hash);
+      const blocked = await recoverTransfers(db, config);
+      if (replace) {
+        assert.ok(blocked.has(source));
+        assert.equal(await fs.readFile(target, "utf8"), "New file");
+        assert.equal(await hashFile(source), original);
+      } else {
+        assert.equal(blocked.size, 0);
+        assert.equal(await hashFile(target), transfer.target_hash);
+        assert.equal(await exists(source), false);
+      }
+    });
+  }
+}
+
+for (const suffix of [".tmp", "/original"]) {
+  test(`interrupted cleanup of ${suffix} cannot replay history or remove a new source`, async (t) => {
+    const { config, db, book, source, target, run } = await fixture(t, true);
+    await book(source);
+    const unlink = fs.unlink;
+    const mock = t.mock.method(fs, "unlink", async (path: string) => {
+      if (path.endsWith(suffix)) throw new Error("Interrupted cleanup");
+      await unlink(path);
+    });
+    assert.equal((await run()).optimized, 1);
+    assert.equal(db.prepare("SELECT state FROM transfers").get()!.state, "committed");
+    const published = await hashFile(target);
+    await fs.writeFile(source, "New edition", { flag: "wx" });
+    assert.ok((await recoverTransfers(db, config)).has(source));
+    mock.mock.restore();
+    assert.equal((await recoverTransfers(db, config)).size, 0);
+    assert.equal(await fs.readFile(source, "utf8"), "New edition");
+    assert.equal(await hashFile(target), published);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+    assert.equal(db.prepare("SELECT optimized FROM runs").get()!.optimized, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM transfers").get()!.n, 0);
+  });
+}
+
+test("an unsupported hard link fails while the in-place source is still visible", async (t) => {
+  const { source, book, run } = await fixture(t);
+  const original = await book(source);
+  t.mock.method(fs, "link", async () => {
+    throw Object.assign(new Error("Hard links unsupported"), { code: "EOPNOTSUPP" });
+  });
+  assert.equal((await run()).optimized, 0);
+  assert.equal(await hashFile(source), original);
+});
+
+test("a competing file in the holding directory is never replaced", async (t) => {
+  const { db, source, book, run } = await fixture(t);
+  const original = await book(source);
+  let occupied = "";
+  await duringOpen(async (path) => {
+    if (occupied || path !== source) return;
+    const row = db.prepare("SELECT payload_json FROM transfers").get();
+    const holding = row && JSON.parse(String(row.payload_json)).holding;
+    if (!holding) return;
+    occupied = join(holding.path, "original");
+    await fs.writeFile(occupied, "Other data", { flag: "wx" });
+  }, run);
+  assert.ok(occupied);
+  assert.equal(await fs.readFile(occupied, "utf8"), "Other data");
+  assert.equal(await hashFile(source), original);
+});
+
+test("a failed history write retains both the original and verified stage until retry", async (t) => {
+  const { config, db, source, book, run } = await fixture(t);
+  const original = await book(source);
+  db.exec(
+    "CREATE TRIGGER fail_result BEFORE INSERT ON results " +
+    "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
+  );
+  assert.equal((await run()).optimized, 0);
+  const row = db.prepare("SELECT * FROM transfers").get()!;
+  const held = join(JSON.parse(String(row.payload_json)).holding.path, "original");
+  assert.equal(await hashFile(held), original);
+  assert.equal(await hashFile(String(row.temporary_path)), row.target_hash);
+  db.exec("DROP TRIGGER fail_result");
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(await exists(held), false);
+  assert.equal(await hashFile(source), row.target_hash);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
 });
