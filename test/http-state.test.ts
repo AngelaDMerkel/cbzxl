@@ -139,11 +139,15 @@ test("batch decisions share a note, preserve history and honor every filter acro
   `);
   const list = async (state: string, offset = 0) => (await request(
     "GET", "/api/issues?state=" + state + "&kind=bad_zip&limit=1&offset=" + offset,
-  )).data as { total: number; items: { id: number }[]; kinds: unknown[]; version: string };
+  )).data as {
+    total: number; items: { id: number }[]; kinds: unknown[]; version: string;
+    counts: { needs_review: number; reviewed: number };
+  };
   const first = await list("needs_review");
   const second = await list("needs_review", 1);
   assert.equal(first.version, second.version);
   assert.equal(first.total, 2);
+  assert.deepEqual(first.counts, { needs_review: 3, reviewed: 0 });
   assert.deepEqual(first.kinds, [{ kind: "bad_zip", count: 2 }, { kind: "resource_limit", count: 1 }]);
   assert.equal(first.items[0]!.id, 2);
   assert.equal(second.items[0]!.id, 1);
@@ -166,6 +170,7 @@ test("batch decisions share a note, preserve history and honor every filter acro
   assert.equal((await list("needs_review")).total, 0);
   const reviewed = await list("reviewed");
   assert.equal(reviewed.total, 2);
+  assert.deepEqual(reviewed.counts, { needs_review: 1, reviewed: 2 });
   assert.equal((await batch({
     ids: [2, 1, 2], action: "reopen", state: "reviewed", note: "Check again", version: reviewed.version,
   })).status, 200);
@@ -220,9 +225,16 @@ test("retry selection counts unique failures and never widens the requested scop
   archive.run("unverified", library.id, "unknown.cbz", "deferred", "source");
   issue.run("1"); // The same archive has two open issues.
   issue.run("unverified");
-  const list = async () => (await request("GET", "/api/issues")).data as {
-    items: { id: number; retryable: boolean }[]; retryable: number; version: string;
+  db.exec("UPDATE issues SET kind='other' WHERE id=11");
+  const list = async (query = "") => (await request("GET", "/api/issues" + query)).data as {
+    items: { id: number; retryable: boolean; retryableIssues: number; pendingRetry: boolean }[];
+    retryable: number; version: string;
   };
+  // The second issue for archive 1 is on another page and of another kind.
+  const page = await list("?limit=1&offset=1");
+  assert.equal(page.items[0]!.id, 11);
+  assert.equal(page.items[0]!.retryableIssues, 2);
+  assert.equal((await list("?kind=other")).items[0]!.retryableIssues, 1);
   const before = await list();
   assert.equal(before.retryable, 3);
   assert.deepEqual(before.items.filter((i) => i.retryable).map((i) => i.id), [11, 3, 2, 1]);
@@ -244,6 +256,8 @@ test("retry selection counts unique failures and never widens the requested scop
     .all(id).map((r) => r.archive_id), ["1", "2"]);
   const pending = await list();
   assert.equal(pending.retryable, 1);
+  assert.deepEqual(pending.items.filter((i) => i.pendingRetry).map((i) => i.id), [11, 2, 1]);
+  assert.ok(pending.items.filter((i) => i.pendingRetry).every((i) => i.retryableIssues === 0));
   assert.deepEqual(await retry({ ids: [1, 2, 4], version: pending.version }), {
     status: 200, data: { id: null, matched: 3, queued: 0, skipped: 3, updated: 0 },
   });
@@ -252,6 +266,8 @@ test("retry selection counts unique failures and never widens the requested scop
   db.prepare("UPDATE runs SET status='cancelled' WHERE id=?").run(id);
   assert.equal((await retry({ all: true, version: pending.version })).status, 409);
   assert.equal(wake.mock.callCount(), 1);
+  assert.equal((await request("POST", "/api/runs", { archiveId: "3" })).status, 202);
+  assert.deepEqual((await list()).items.filter((i) => i.pendingRetry).map((i) => i.id), [3]);
 });
 
 async function queuedRetry(t: TestContext, count: number) {

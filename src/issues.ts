@@ -34,7 +34,13 @@ export function selectIssues(library: string, filter: IssueFilter, ids?: number[
 
 export type IssueSelection = ReturnType<typeof selectIssues>;
 
-export function issueCounts(db: DatabaseSync, library: string, filter: IssueFilter, converted?: string) {
+export function issueCounts(
+  db: DatabaseSync,
+  library: string,
+  filter: IssueFilter,
+  converted?: string,
+  pageArchives?: ReadonlySet<SQLInputValue>,
+) {
   const state = selectIssues(library, { ...filter, kind: null });
   // Read only a summary per failure type, even for very large queues.
   // New issues change the count and high-water mark. An edit to an existing
@@ -48,20 +54,27 @@ export function issueCounts(db: DatabaseSync, library: string, filter: IssueFilt
   const digest = createHash("sha256").update(json([library, filter.state, filter.kind, matching]));
   // Queue and inventory changes can expand the retry set without an issue
   // edit. Bind the selection to the eligible archives shown at preview time.
+  // Reuse the eligibility pass for cross-page duplicate counts. Only retain
+  // counts for the archives on this page, regardless of the selection size.
+  const retryCounts = new Map<SQLInputValue, number>();
   let retryable = 0;
   if (filter.state !== "reviewed") {
     const targets = retrySelection(selectIssues(library, filter), converted);
     const rows = db.prepare(`
-      SELECT DISTINCT a.id,a.location,a.path,a.fingerprint ${targets.sql} ORDER BY a.id
+      SELECT a.id,a.location,a.path,a.fingerprint,count(*) AS linked
+      ${targets.sql} GROUP BY a.id ORDER BY a.id
     `);
     for (const row of rows.iterate(...targets.params)) {
-      digest.update(json(row));
+      const { linked, ...archive } = row;
+      digest.update(json(archive));
+      if (pageArchives?.has(row.id!)) retryCounts.set(row.id!, Number(linked));
       retryable++;
     }
   }
   return {
     version: digest.digest("hex"),
     retryable,
+    retryCounts,
     total: matching.reduce((sum, row) => sum + Number(row.count), 0),
     kinds: rows.map(({ kind, count }) => ({ kind, count })),
   };
@@ -106,16 +119,18 @@ export const failedArchive = `
 
 // A second issue for an archive already in a pending retry must not enqueue
 // a second copy. The worker checks its own targets without this exclusion.
-export const retryableIssue = `
-  i.state='needs_review' AND ${failedArchive}
-  AND a.id NOT IN (
-    SELECT archive_id FROM retry_targets WHERE run_id IN (
-      SELECT id FROM runs WHERE status IN ('queued','running','stopping')
-    )
-    UNION ALL
-    SELECT archive_id FROM runs WHERE scope<>'retry' AND archive_id IS NOT NULL
-      AND status IN ('queued','running','stopping')
+export const pendingArchiveIds = `
+  SELECT archive_id FROM retry_targets WHERE run_id IN (
+    SELECT id FROM runs WHERE status IN ('queued','running','stopping')
   )
+  UNION ALL
+  SELECT archive_id FROM runs WHERE scope<>'retry' AND archive_id IS NOT NULL
+    AND status IN ('queued','running','stopping')
+`;
+
+const retryableIssue = `
+  i.state='needs_review' AND ${failedArchive}
+  AND a.id NOT IN (${pendingArchiveIds})
 `;
 
 export function retrySelection(selection: IssueSelection, converted?: string) {
