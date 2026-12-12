@@ -332,19 +332,27 @@ test("unrecognized input, pending replacements and unrelated destinations never 
   }
 });
 
-test("migration snapshots committed WAL data left by an interrupted writer", async () => {
-  const f = await fixture();
-  legacy(f.source);
+async function interruptedWalWriter(source: string): Promise<void> {
   const program =
     "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1]);db.exec(\"PRAGMA journal_mode=WAL;INSERT INTO converted_archives VALUES('Series/Wal.cbz',900,600,'processed','Lossless','open',NULL,'2026-01-02T00:00:00Z')\");process.stdout.write('ready');setInterval(()=>{},1000);";
-  const child = spawn(process.execPath, ["-e", program, f.source], {
+  const child = spawn(process.execPath, ["-e", program, source], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   try {
     await once(child.stdout!, "data");
     child.kill("SIGKILL");
     await once(child, "exit");
-    assert.ok((await fs.stat(f.source + "-wal")).size > 0);
+  } finally {
+    child.kill("SIGKILL");
+  }
+  assert.ok((await fs.stat(source + "-wal")).size > 0);
+}
+
+test("migration snapshots committed WAL data left by an interrupted writer", async () => {
+  const f = await fixture();
+  legacy(f.source);
+  try {
+    await interruptedWalWriter(f.source);
     const dry = await migrate({ ...f, dryRun: true });
     assert.equal(dry.counts.archives, 2);
     const kept = await migrate(f);
@@ -361,7 +369,6 @@ test("migration snapshots committed WAL data left by an interrupted writer", asy
     verifyDatabase(target);
     target.close();
   } finally {
-    child.kill("SIGKILL");
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
@@ -728,6 +735,66 @@ test("a visible target after an interrupted link requires durable file and ances
     failure.mock.restore();
     fs.open = open;
     syncBuiltinESMExports();
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a different database substituted immediately after opening cannot authorize cleanup", async () => {
+  const f = await fixture();
+  legacy(f.source);
+  const original = await hashFile(f.source);
+  const replacement = join(f.dir, "replacement.db");
+  await fs.copyFile(f.source, replacement);
+  const expected = (await fs.stat(replacement, { bigint: true })).ino;
+  const lstat = fs.lstat;
+  let replaced = false;
+  try {
+    fs.lstat = (async (...args: Parameters<typeof fs.lstat>) => {
+      if (!replaced && String(args[0]) === f.source + "-wal") {
+        await fs.rename(replacement, f.source);
+        replaced = true;
+      }
+      return lstat(...args);
+    }) as typeof fs.lstat;
+    syncBuiltinESMExports();
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /Source changed while opening/,
+    );
+    assert.equal(replaced, true);
+    assert.equal((await fs.stat(f.source, { bigint: true })).ino, expected);
+    assert.equal(await hashFile(f.source), original);
+    await assert.rejects(fs.stat(f.target), { code: "ENOENT" });
+  } finally {
+    fs.lstat = lstat;
+    syncBuiltinESMExports();
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("closing a rejected snapshot preserves replacement WAL and SHM files", async (t) => {
+  const f = await fixture();
+  try {
+    legacy(f.source);
+    await interruptedWalWriter(f.source);
+    const before = await hashFile(f.source);
+    const link = fs.link;
+    const replacement = "replacement sidecar";
+    t.mock.method(fs, "link", async (from: PathLike, to: PathLike) => {
+      await link(from, to);
+      for (const suffix of ["-wal", "-shm"]) {
+        await fs.rename(f.source + suffix, f.source + ".saved" + suffix);
+        await fs.writeFile(f.source + suffix, replacement);
+      }
+    });
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /Source changed during migration/,
+    );
+    assert.equal(await hashFile(f.source), before);
+    for (const suffix of ["-wal", "-shm"])
+      assert.equal(await fs.readFile(f.source + suffix, "utf8"), replacement);
+  } finally {
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });

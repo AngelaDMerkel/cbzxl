@@ -61,9 +61,12 @@ database for rollback.
 If you explicitly want to delete the old database, verify your independent
 backup and add `--remove-source` to the import command. You can also rerun the
 same import with this flag before starting the app. The source and directory
-must be writable for removal. The migrator verifies both databases and the
-receipt before cleanup and refuses a changed destination. Do not combine
-`--remove-source` with `--dry-run`.
+must be writable for removal. Keep both apps stopped and ensure exclusive
+filesystem access for the entire command, including pausing sync clients and
+backup software that can replace database files. The migrator verifies both
+databases and the receipt, acquires an exclusive SQLite lock for cleanup and
+rechecks file identities. SQLite locks cannot prevent external renames.
+Do not combine `--remove-source` with `--dry-run`.
 
 The report contains the source format and digest, copied counts, omitted
 categories, warnings, destination digest, and cleanup status. Failed attempts

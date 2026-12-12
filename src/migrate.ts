@@ -613,9 +613,45 @@ async function syncPublication(source: string, destination: string) {
 
 async function companions(source: string): Promise<Map<string, Identity>> {
   const result = new Map<string, Identity>();
-  for (const path of [source, source + "-wal", source + "-shm"])
-    if (await exists(path)) result.set(path, await identity(path));
+  for (const path of [source + "-wal", source + "-shm", source + "-journal"]) {
+    try {
+      result.set(path, await identity(path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  // Sample the main database last, immediately before the caller's decision.
+  result.set(source, await identity(source));
   return result;
+}
+
+function sameSourceFile(
+  source: string,
+  path: string,
+  before: Identity,
+  after: Identity,
+) {
+  // SQLite can change SHM timestamps as read locks are released. The WAL,
+  // rollback journal and main database must stay completely unchanged.
+  if (path === source + "-shm")
+    return (
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size
+    );
+  return sameIdentity(before, after);
+}
+
+async function verifySource(source: string, before: Map<string, Identity>) {
+  const current = await companions(source);
+  if (
+    before.size !== current.size ||
+    [...before].some(([path, stamp]) => {
+      const after = current.get(path);
+      return !after || !sameSourceFile(source, path, stamp, after);
+    })
+  )
+    throw new Error("Source changed during migration; cleanup refused");
 }
 
 // Native startup resolves library symlinks. The migration container may have
@@ -759,18 +795,15 @@ export async function migrate(
   let workspace: string | undefined;
   try {
     workspace = await mkdtemp(resolve(dirname(targetPath), ".cbzxl-migrate-"));
-    // Cleanup needs an exclusive writable handle. Ordinary imports are read-only.
-    source = new DatabaseSync(sourcePath, {
-      readOnly: !options.removeSource,
-      timeout: 5000,
-      readBigInts: true,
-    });
-    source.exec(
-      options.removeSource
-        ? "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT"
-        : "BEGIN; SELECT count(*) FROM sqlite_master",
-    );
+    // Keep the snapshot handle read-only. A writable SQLite handle can
+    // checkpoint or unlink a different WAL at the same path on close.
+    source = new DatabaseSync(sourcePath, { readOnly: true, timeout: 5000 });
+    source.exec("BEGIN; SELECT count(*) FROM sqlite_master");
     const protectedFiles = await companions(sourcePath);
+    if (!sameIdentity(sourceIdentity, protectedFiles.get(sourcePath)!))
+      throw new Error(
+        "Source changed while opening the database; migration refused",
+      );
     const snapshot = resolve(workspace, "source.sqlite3");
     await backup(source, snapshot);
     const snapshotDb = new DatabaseSync(snapshot, {
@@ -918,9 +951,7 @@ export async function migrate(
         throw new Error(
           "Published destination changed; source cleanup refused",
         );
-      for (const [path, before] of protectedFiles)
-        if (!sameIdentity(before, await identity(path)))
-          throw new Error("Source changed during migration; cleanup refused");
+      await verifySource(sourcePath, protectedFiles);
       if (!sameIdentity(publishedIdentity, await identity(targetPath)))
         throw new Error(
           "Published destination changed; source cleanup refused",
@@ -932,16 +963,28 @@ export async function migrate(
         await atomicJson(reportPath, report);
         return report;
       }
+      // Acquire a write lock only for the offline cleanup window. Check
+      // again after the lock transition in case a writer intervened.
+      source.close();
+      source = undefined;
+      source = new DatabaseSync(sourcePath, { timeout: 5000 });
+      source.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT");
+      await verifySource(sourcePath, protectedFiles);
+      if (!sameIdentity(publishedIdentity, await identity(targetPath)))
+        throw new Error(
+          "Published destination changed; source cleanup refused",
+        );
       await fs.unlink(sourcePath);
       report.sourceRemoved = true;
       source.close();
       source = undefined;
-      for (const [path, before] of protectedFiles)
-        if (path !== sourcePath && (await exists(path))) {
-          const after = await identity(path);
-          if (after.dev === before.dev && after.ino === before.ino)
-            await fs.unlink(path);
-        }
+      for (const path of [sourcePath + "-wal", sourcePath + "-shm"]) {
+        const before = protectedFiles.get(path);
+        if (!before || !(await exists(path))) continue;
+        if (await exists(sourcePath)) break;
+        if (sameSourceFile(sourcePath, path, before, await identity(path)))
+          await fs.unlink(path);
+      }
       await syncDirectory(dirname(sourcePath));
       report.status = "completed";
       report.finishedAt = now();
