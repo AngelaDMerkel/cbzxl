@@ -12,7 +12,7 @@ import {
 } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
 import { activeLibrary, enqueue, totals } from "../src/library.ts";
-import { Worker } from "../src/worker.ts";
+import { Worker, type Progress } from "../src/worker.ts";
 
 async function fixture(t: TestContext) {
   const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-audit-ops-"));
@@ -51,6 +51,66 @@ async function fixture(t: TestContext) {
   }
   return { db, library, config, run, worker, disableConverted };
 }
+
+test("scan reports discovery and indexing separately from conversion", async (t) => {
+  const { config, run, worker } = await fixture(t);
+  const nested = join(config.source, "series");
+  await fs.mkdir(nested);
+  for (let i = 0; i < 5; i++)
+    await writeArchive(join(nested, i + ".cbz"), [], "");
+  const snapshots: Progress[] = [];
+  const { open, opendir } = fs;
+  fs.opendir = async (...args) => {
+    snapshots.push(structuredClone(worker.current!));
+    return opendir(...args);
+  };
+  fs.open = async (...args) => {
+    snapshots.push(structuredClone(worker.current!));
+    return open(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run()).status, "succeeded");
+  } finally {
+    Object.assign(fs, { open, opendir });
+    syncBuiltinESMExports();
+  }
+  const discovering = snapshots.find((p) => p.stage === "Scanning library");
+  assert.ok(discovering?.scan);
+  assert.equal(discovering.scan.found, 0);
+  const indexing = snapshots.find((p) => p.scan && p.scan.indexed > 0);
+  assert.equal(indexing?.scan?.directories, 3);
+  assert.equal(indexing?.scan?.found, 5);
+  assert.equal(indexing?.total, 0);
+  const conversion = snapshots.find((p) => !p.scan);
+  assert.equal(conversion?.total, 5);
+  assert.equal(conversion.checked, 0);
+  assert.ok(conversion.startedAt >= discovering.startedAt);
+});
+
+test("cancelling on the final index read leaves no snapshot or conversion", async (t) => {
+  const { config, run, worker, db } = await fixture(t);
+  const file = join(config.source, "book.cbz");
+  await writeArchive(file, [], "");
+  const original = fs.open;
+  let opened = 0;
+  fs.open = async (...args) => {
+    if (args[0] === file && ++opened === 2)
+      worker.cancel(worker.current!.runId);
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run()).status, "cancelled");
+  } finally {
+    fs.open = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(opened, 2);
+  assert.equal(worker.current, null);
+  assert.equal(db.prepare("SELECT count(*) n FROM snapshots").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM results").get()?.n, 0);
+});
 
 test("a file changing while indexed does not stop an unrelated lossless conversion run", async (t) => {
   const { db, config, run } = await fixture(t);

@@ -46,6 +46,7 @@ import { publish, recoverTransfers, unchanged } from "./transfers.ts";
 export interface Progress {
   runId: string;
   stage: string;
+  scan?: { found: number; indexed: number; directories: number };
   total: number;
   checked: number;
   fraction: number;
@@ -173,6 +174,7 @@ export class Worker {
       this.current = {
         runId: run.id,
         stage: "Scanning library",
+        scan: { found: 0, indexed: 0, directories: 0 },
         total: 0,
         checked: 0,
         fraction: 0,
@@ -206,6 +208,7 @@ export class Worker {
 
   private async discover(signal: AbortSignal): Promise<Discovered[]> {
     const found: Discovered[] = [];
+    const scan = this.current!.scan!;
     const roots: [Location, string | undefined][] = [
       ["source", this.config.source],
       ["converted", this.config.converted],
@@ -214,6 +217,7 @@ export class Worker {
       if (!root) continue;
       const walk = async (directory: string): Promise<void> => {
         signal.throwIfAborted();
+        scan.directories++;
         for await (const entry of await opendir(directory)) {
           signal.throwIfAborted();
           const path = join(directory, entry.name);
@@ -226,12 +230,14 @@ export class Worker {
           )
             continue;
           if (entry.isDirectory()) await walk(path);
-          else if (entry.isFile() && /\.cbz$/i.test(entry.name))
+          else if (entry.isFile() && /\.cbz$/i.test(entry.name)) {
             found.push({
               path: relative(root, path).split(sep).join("/"),
               location,
               absolute: path,
             });
+            scan.found++;
+          }
         }
       };
       await walk(root);
@@ -268,7 +274,8 @@ export class Worker {
       this.config,
       signal,
     );
-    await unchanged(path, stamp, fingerprint);
+    await unchanged(path, stamp, fingerprint, signal);
+    signal.throwIfAborted();
     if (
       stored &&
       (stored.fingerprint === fingerprint ||
@@ -422,8 +429,12 @@ export class Worker {
       seen = new Set<string>();
     const candidates: Archive[] = [];
     let deferred = 0;
-    for (const file of files) {
+    const progress = this.current!;
+    const scan = progress.scan!;
+    progress.stage = "Indexing archives";
+    for (const [i, file] of files.entries()) {
       signal.throwIfAborted();
+      scan.indexed = i;
       if (blocked.has(file.absolute)) continue;
       let indexed;
       try {
@@ -459,6 +470,9 @@ export class Worker {
           : indexed.changed || !indexed.archive.format_counts;
       if (eligible) candidates.push(indexed.archive);
     }
+    signal.throwIfAborted();
+    scan.indexed = files.length;
+    progress.stage = "Checking library history";
     transaction(this.db, () => {
       for (const row of this.db
         .prepare(
@@ -494,8 +508,11 @@ export class Worker {
       throw new Error(
         "The selected archive is unavailable or has an unresolved transfer",
       );
-    this.current!.checked = deferred;
-    this.current!.total = candidates.length + deferred;
+    delete progress.scan;
+    progress.stage = "Validating archives";
+    progress.startedAt = Date.now();
+    progress.checked = deferred;
+    progress.total = candidates.length + deferred;
     for (const archive of candidates) {
       signal.throwIfAborted();
       this.current!.fraction = 0;
@@ -507,6 +524,7 @@ export class Worker {
       );
     }
     // Interruptions and per-file delays must not become measured data points.
+    signal.throwIfAborted();
     if (
       complete &&
       !this.db
@@ -579,7 +597,7 @@ export class Worker {
         signal,
         join(workspace, "input"),
       );
-      await unchanged(source, sourceIdentity, sourceHash);
+      await unchanged(source, sourceIdentity, sourceHash, signal);
       const pages = contents.entries.filter(
         (entry) =>
           !entry.directory &&
@@ -678,7 +696,7 @@ export class Worker {
           ? "retained"
           : "unchanged";
         update.status = outcome.outcome;
-        await unchanged(source, sourceIdentity, sourceHash);
+        await unchanged(source, sourceIdentity, sourceHash, signal);
         transaction(this.db, () => recordOutcome(this.db, outcome, update));
         return;
       }
@@ -706,7 +724,7 @@ export class Worker {
               }
             : page,
         );
-        await unchanged(source, sourceIdentity, sourceHash);
+        await unchanged(source, sourceIdentity, sourceHash, signal);
         transaction(this.db, () => recordOutcome(this.db, outcome, update));
         return;
       }
