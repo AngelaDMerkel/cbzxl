@@ -376,10 +376,8 @@ export function applicationServer(
         const { limit, offset } = page(url);
         const filter = issueFilter(url.searchParams.get("state") ?? "needs_review", url.searchParams.get("kind"));
         const { sql, params } = selectIssues(library.id, filter);
-        const retries = retrySelection({ sql, params }, config.converted);
         send(response, 200, {
-          ...issueCounts(db, library.id, filter),
-          retryable: db.prepare("SELECT count(DISTINCT a.id) n " + retries.sql).get(...retries.params)!.n,
+          ...issueCounts(db, library.id, filter, config.converted),
           items: db
             .prepare(issueQuery + ", (" + retryableIssue + ") AS retryable " + sql +
               " ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?")
@@ -410,7 +408,7 @@ export function applicationServer(
         const version = text(input.version, "Selection version", 64);
         // Everything after the final body await is synchronous. No worker or
         // concurrent browser update can interleave validation with the write.
-        const current = issueCounts(db, library.id, filter);
+        const current = issueCounts(db, library.id, filter, config.converted);
         const selection = selectIssues(library.id, filter, selected);
         const matched = selected ? Number(db.prepare("SELECT count(*) n " + selection.sql)
           .get(...selection.params)!.n) : current.total;

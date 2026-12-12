@@ -242,12 +242,16 @@ test("retry selection counts unique failures and never widens the requested scop
   });
   assert.deepEqual(db.prepare("SELECT archive_id FROM retry_targets WHERE run_id=? ORDER BY archive_id")
     .all(id).map((r) => r.archive_id), ["1", "2"]);
-  assert.equal((await list()).retryable, 1);
-  assert.deepEqual(await retry({ ids: [1, 2, 4] }), {
+  const pending = await list();
+  assert.equal(pending.retryable, 1);
+  assert.deepEqual(await retry({ ids: [1, 2, 4], version: pending.version }), {
     status: 200, data: { id: null, matched: 3, queued: 0, skipped: 3, updated: 0 },
   });
   assert.equal(wake.mock.callCount(), 1);
   assert.equal(db.prepare("SELECT count(*) n FROM runs").get()!.n, 1);
+  db.prepare("UPDATE runs SET status='cancelled' WHERE id=?").run(id);
+  assert.equal((await retry({ all: true, version: pending.version })).status, 409);
+  assert.equal(wake.mock.callCount(), 1);
 });
 
 async function queuedRetry(t: TestContext, count: number) {

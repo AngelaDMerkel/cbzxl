@@ -34,7 +34,7 @@ export function selectIssues(library: string, filter: IssueFilter, ids?: number[
 
 export type IssueSelection = ReturnType<typeof selectIssues>;
 
-export function issueCounts(db: DatabaseSync, library: string, filter: IssueFilter) {
+export function issueCounts(db: DatabaseSync, library: string, filter: IssueFilter, converted?: string) {
   const state = selectIssues(library, { ...filter, kind: null });
   // Read only a summary per failure type, even for very large queues.
   // New issues change the count and high-water mark. An edit to an existing
@@ -45,11 +45,23 @@ export function issueCounts(db: DatabaseSync, library: string, filter: IssueFilt
     ${state.sql} GROUP BY i.kind ORDER BY i.kind
   `).all(...state.params);
   const matching = rows.filter((row) => filter.kind === null || row.kind === filter.kind);
-  const version = createHash("sha256")
-    .update(json([library, filter.state, filter.kind, matching]))
-    .digest("hex");
+  const digest = createHash("sha256").update(json([library, filter.state, filter.kind, matching]));
+  // Queue and inventory changes can expand the retry set without an issue
+  // edit. Bind the selection to the eligible archives shown at preview time.
+  let retryable = 0;
+  if (filter.state !== "reviewed") {
+    const targets = retrySelection(selectIssues(library, filter), converted);
+    const rows = db.prepare(`
+      SELECT DISTINCT a.id,a.location,a.path,a.fingerprint ${targets.sql} ORDER BY a.id
+    `);
+    for (const row of rows.iterate(...targets.params)) {
+      digest.update(json(row));
+      retryable++;
+    }
+  }
   return {
-    version,
+    version: digest.digest("hex"),
+    retryable,
     total: matching.reduce((sum, row) => sum + Number(row.count), 0),
     kinds: rows.map(({ kind, count }) => ({ kind, count })),
   };
