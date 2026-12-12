@@ -45,7 +45,9 @@ async function command(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
+        PATH: process.env.PATH,
+        LC_ALL: "C",
+        TMPDIR: config.scratch,
         MAGICK_TEMPORARY_PATH: config.scratch,
         MAGICK_THREAD_LIMIT: String(config.threads),
         OMP_NUM_THREADS: String(config.threads),

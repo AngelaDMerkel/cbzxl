@@ -57,7 +57,7 @@ for (const format of ["BMP", "TIFF"] as const) {
   });
 }
 
-test("native page conversion limits threads and ImageMagick memory throughout", async (t) => {
+test("native tools receive only codec settings and honor resource limits throughout", async (t) => {
   const { entry, output, policy, config, tools } = await fixture(t, "BMP");
   const calls = t.mock.method(childProcess, "spawn");
   syncBuiltinESMExports();
@@ -66,7 +66,15 @@ test("native page conversion limits threads and ImageMagick memory throughout", 
     assert.equal(conversion.result.outcome, "converted");
     const observed = new Set<string>();
     for (const call of calls.mock.calls) {
-      const [binary, args] = call.arguments;
+      const [binary, args, options] = call.arguments;
+      assert.deepEqual(options.env, {
+        PATH: process.env.PATH,
+        LC_ALL: "C",
+        TMPDIR: config.scratch,
+        MAGICK_TEMPORARY_PATH: config.scratch,
+        MAGICK_THREAD_LIMIT: "1",
+        OMP_NUM_THREADS: "1",
+      });
       observed.add(binary);
       if (binary === tools.imagemagick) {
         const index = args.indexOf("-limit");
