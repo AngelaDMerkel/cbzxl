@@ -268,6 +268,54 @@ test("batch selection catches mid-request changes before any decision is written
   assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
 });
 
+test("cached issue pages track transfer cleanup, inventory changes and rollback", async (t) => {
+  const { db, request, library } = fixture(t);
+  db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,fingerprint,created_at,updated_at)
+      VALUES ('book',?,'book.cbz','failed',?,'','')
+  `).run(library.id, "a".repeat(64));
+  addIssue(db, "book", "transfer_conflict", "Keep the original");
+  addIssue(db, "book", "other", "Other finding");
+  const list = async () => (await request("GET", "/api/issues?kind=transfer_conflict&limit=1")).data as {
+    version: string; retryable: number; items: { pendingTransfer: boolean; retryableIssues: number }[];
+  };
+  const retry = (version: string) => request("POST", "/api/issues/batch", {
+    kind: "transfer_conflict", action: "retry", state: "needs_review", all: true, version,
+  });
+  const initial = await list();
+  assert.equal(initial.retryable, 1);
+  assert.equal(initial.items[0]!.pendingTransfer, false);
+  assert.deepEqual(await list(), initial);
+
+  // An unrelated edit must leave a filtered decision usable.
+  db.exec("UPDATE issues SET message='Unrelated' WHERE kind='other'");
+  assert.deepEqual(await list(), initial);
+  db.prepare("UPDATE archives SET fingerprint=? WHERE id='book'").run("b".repeat(64));
+  const changed = await list();
+  assert.equal(changed.retryable, 1);
+  assert.notEqual(changed.version, initial.version);
+  assert.equal((await retry(initial.version)).status, 409);
+
+  db.exec("BEGIN; UPDATE archives SET status='optimized' WHERE id='book'");
+  assert.equal((await list()).retryable, 0);
+  db.exec("ROLLBACK");
+  assert.deepEqual(await list(), changed);
+
+  db.exec(`
+    INSERT INTO transfers(id,archive_id,source_path,target_path,temporary_path,
+      source_hash,target_hash,kind,state,payload_json,created_at)
+      VALUES ('pending','book','src','dest','tmp','before','after','source','blocked','{}','')
+  `);
+  const pending = await list();
+  assert.equal(pending.retryable, 0);
+  assert.equal(pending.items[0]!.pendingTransfer, true);
+  assert.equal(pending.items[0]!.retryableIssues, 0);
+  assert.equal((await retry(changed.version)).status, 409);
+  db.exec("DELETE FROM transfers WHERE id='pending'");
+  assert.equal((await retry(pending.version)).status, 409);
+  assert.deepEqual(await list(), changed);
+});
+
 test("retry selection counts unique failures and never widens the requested scope", async (t) => {
   const { db, library, request, wake } = fixture(t);
   const archive = db.prepare(`

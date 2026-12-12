@@ -16,7 +16,8 @@ import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
 import { json, now, setting, transaction } from "./database.ts";
 import {
-  issueCounts, pendingArchiveIds, retrySelection, reviewIssues, selectIssues, visibleIssues,
+  failedArchive, issueCounts, pageRetryCounts, pendingArchiveIds,
+  retrySelection, reviewIssues, selectIssues, visibleIssues,
 } from "./issues.ts";
 import type { Worker } from "./worker.ts";
 import { getSchedule, saveSchedule } from "./schedule.ts";
@@ -391,27 +392,25 @@ export function applicationServer(
         const { limit, offset } = page(url);
         const filter = issueFilter(url.searchParams.get("state") ?? "needs_review", url.searchParams.get("kind"));
         const { sql, params } = selectIssues(library.id, filter);
-        const pageItems = db.prepare(
-          issueQuery + ", a.id IN (" + pendingArchiveIds + ") AS pendingRetry " + sql +
-          " ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
-        ).all(...params, limit, offset);
-        const { retryCounts, ...summary } = issueCounts(
-          db, library.id, filter, config.converted, new Set(pageItems.map((i) => i.archive_id!)),
-        );
-        const counts = db.prepare(`
-          SELECT count(*) FILTER (WHERE i.state='needs_review') AS needs_review,
-                 count(*) FILTER (WHERE i.state='reviewed') AS reviewed
-          ${visibleIssues}
-        `).get(library.id);
+        const pageItems = db.prepare(`
+          ${issueQuery}, a.id IN (${pendingArchiveIds}) AS pendingRetry,
+            a.id IN (SELECT archive_id FROM transfers) AS pendingTransfer,
+            (${failedArchive}) AS failedArchive
+          ${sql} ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?
+        `).all(config.converted ? 1 : 0, ...params, limit, offset);
+        const retryCounts = pageRetryCounts(db, filter, pageItems
+          .filter((i) => i.failedArchive && !i.pendingRetry)
+          .map((i) => i.archive_id!));
         send(response, 200, {
-          ...summary, counts,
-          items: pageItems.map((issue) => {
+          ...issueCounts(db, library.id, filter, config.converted),
+          items: pageItems.map(({ failedArchive: _, ...issue }) => {
             const retryableIssues = retryCounts.get(issue.archive_id!) ?? 0;
             return {
               ...issue,
               retryable: issue.state === "needs_review" && retryableIssues > 0,
               retryableIssues,
               pendingRetry: !!issue.pendingRetry,
+              pendingTransfer: !!issue.pendingTransfer,
               offline: offline(config, issue.location, issue.status),
             };
           }),
