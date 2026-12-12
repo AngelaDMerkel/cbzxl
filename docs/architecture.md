@@ -43,7 +43,8 @@ and unsupported entries never go to the encoder.
    the intended result and page history.
 2. Both routes use a private, recorded directory beside the source to hold
    the original. The worker checks the displaced file's identity and hash.
-   A same-filesystem move with `mv -n` publishes the complete staged file.
+   A same-filesystem move publishes the complete staged file. Linux uses
+   GNU `mv -nT`. Native macOS uses `renamex_np` with `RENAME_EXCL`.
    The worker checks that the move consumed staging and that the destination
    is the expected file. This protocol does not require hard links.
 

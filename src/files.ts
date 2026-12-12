@@ -63,7 +63,10 @@ const move = promisify(execFile);
 
 // Node's rename overwrites a file which arrives after the last existence
 // check. Use the system's no-clobber move on an adjacent, complete file.
-// Both BSD and GNU mv can exit successfully when they skip a collision.
+// GNU mv may exit successfully after skipping a collision. macOS mv -n
+// can race another move, so invoke Darwin's exclusive rename directly via
+// the Python runtime in the Apple Command Line Tools. No shell or scripts
+// from the user's environment are involved.
 export async function renameExclusive(
   source: string,
   target: string,
@@ -78,8 +81,24 @@ export async function renameExclusive(
     return undefined;
   });
   if (occupied) throw new Error("Destination already exists: " + to);
-  const args = process.platform === "linux" ? ["-nT"] : ["-n"];
-  await move("/bin/mv", [...args, from, to], {
+  const darwin = process.platform === "darwin";
+  const args = darwin
+    ? [
+        "-I",
+        "-S",
+        "-c",
+        `
+import ctypes, os, sys
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+RENAME_EXCL = 4
+if rename(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_EXCL):
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error))
+`,
+      ]
+    : ["-nT"];
+  await move(darwin ? "/usr/bin/python3" : "/bin/mv", [...args, from, to], {
     env: { LC_ALL: "C" },
     timeout: 60000,
     maxBuffer: 16384,

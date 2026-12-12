@@ -52,8 +52,8 @@ covers the previous named volume, paths, API token and health check.
 ## Run natively
 
 Install Node 24.22.3 or newer in the 24.x series, pnpm 11.25.0, libjxl's `cjxl` and `djxl` tools (tested with
-0.11.2), and ImageMagick 7. Publication uses the system `/bin/mv` on macOS
-or GNU coreutils on Linux. Set the paths in `.env` to local directories.
+0.11.2), and ImageMagick 7. Linux uses GNU coreutils. On macOS, install
+Apple Command Line Tools for the system Python 3 bridge to `renamex_np`. Set the paths in `.env` to local directories.
 
 ```dotenv
 SOURCE_DIR=./comics

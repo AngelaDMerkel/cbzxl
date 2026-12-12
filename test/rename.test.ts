@@ -40,7 +40,7 @@ test("only one simultaneous upload can claim the destination name", async (t) =>
   t.after(() => rm(dir, { recursive: true, force: true }));
   const names = ["first", "second"];
   for (const name of names) await writeFile(join(dir, name), name);
-  const dest = join(dir, "book.cbz");
+  const dest = join(dir, "book 日本語.cbz");
   const results = await Promise.allSettled(
     names.map((name) => renameExclusive(join(dir, name), dest)),
   );
