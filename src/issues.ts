@@ -39,6 +39,21 @@ export function selectIssues(
 
 export type IssueSelection = ReturnType<typeof selectIssues>;
 
+// Issues are retained. Inserts advance the high-water mark and edits advance
+// the per-kind revisions. Polling needs no archive scan or eligibility digest.
+export function issueRevision(db: DatabaseSync) {
+  const row = db.prepare(`
+    SELECT (SELECT max(id) FROM issues) AS newest,
+      (SELECT sum(value) FROM meta WHERE key GLOB 'issue_edits:*') AS edits
+  `).get()!;
+  return json([row.newest, row.edits]);
+}
+
+export function issueVersion(issue: Record<string, unknown>) {
+  // Include the diagnostic itself: updates can share a millisecond.
+  return createHash("sha256").update(json(issue)).digest("hex");
+}
+
 function summarize(
   db: DatabaseSync,
   library: string,

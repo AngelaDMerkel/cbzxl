@@ -475,6 +475,46 @@ test("batch review, reopening and lossless retries respect selection across page
   }
 });
 
+test("individual reviews keep a stale note for reconsideration and follow remote decisions", async (t) => {
+  const { db, library, connect, config } = await fixture(t);
+  db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,created_at,updated_at)
+      VALUES ('book',?,'Book.cbz','failed','','')
+  `).run(library.id);
+  addIssue(db, "book", "source_invalid", "First failure");
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    await page.locator("#attention-button").click();
+    await page.getByRole("button", { name: "Book.cbz", exact: true }).click();
+    await page.getByRole("button", { name: "Review item", exact: true }).click();
+    const note = page.getByLabel("Review note", { exact: true });
+    await note.fill("I checked the original");
+    addIssue(db, "book", "source_invalid", "Updated ZIP diagnostic");
+    const mark = page.getByRole("button", { name: "Mark reviewed", exact: true });
+    await mark.click();
+    await page.getByText("Updated ZIP diagnostic", { exact: true }).waitFor();
+    assert.equal(await note.inputValue(), "I checked the original");
+    assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()?.n, 0);
+    await mark.click();
+    await page.getByText("No items need review.").waitFor();
+
+    // Make a decision from a second client without changing the run queue.
+    const url = new URL("/api/issues/1", page.url()).href;
+    const headers = { Authorization: "Bearer " + config.token, "X-CBZXL-Request": "1" };
+    const { version } = await (await page.request.get(url, { headers })).json();
+    const updated = await page.request.patch(url, {
+      headers, data: { version, state: "needs_review", note: "Follow up" },
+    });
+    assert.equal(updated.status(), 200);
+    await page.locator("#issues-open").getByText("1", { exact: true }).waitFor();
+    assert.ok(await page.getByRole("button", { name: "Book.cbz", exact: true }).isVisible());
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("off-page retries refresh eligibility without disturbing a review draft", async (t) => {
   const { db, library, connect } = await fixture(t);
   const archive = db.prepare(`

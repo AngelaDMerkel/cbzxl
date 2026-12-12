@@ -16,7 +16,7 @@ import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
 import { json, now, setting, transaction } from "./database.ts";
 import {
-  failedArchive, issueCounts, pageRetryCounts, pendingArchiveIds,
+  failedArchive, issueCounts, issueRevision, issueVersion, pageRetryCounts, pendingArchiveIds,
   retrySelection, reviewIssues, selectIssues, visibleIssues,
 } from "./issues.ts";
 import type { Worker } from "./worker.ts";
@@ -129,7 +129,7 @@ function requireQueueSpace(db: DatabaseSync, enabled: number) {
 // the write. Older API clients can still submit unconditional updates.
 function checkVersion(input: Record<string, unknown>, current: string | null) {
   if (input.version !== undefined && input.version !== current)
-    throw new HttpError(409, "The saved settings changed. Reload them before saving again.");
+    throw new HttpError(409, "The record changed. Reload it before saving again.");
 }
 
 function offline(config: Config, location: unknown, status: unknown) {
@@ -251,6 +251,7 @@ export function applicationServer(
         );
         send(response, 200, {
           library,
+          issueRevision: issueRevision(db),
           totals: totals(db, library.id),
           snapshotId: db.prepare(
             "SELECT id FROM snapshots WHERE library_id=? AND recorded_at<=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
@@ -481,17 +482,20 @@ export function applicationServer(
         const id = match[1]!;
         const issue = db.prepare(issueQuery + visibleIssues + " AND i.id=?").get(library.id, id);
         if (!issue) throw new HttpError(404, "Issue not found");
+        const version = issueVersion(issue);
         if (method === "GET") {
           const { limit, offset } = page(url);
           const events = db.prepare(
             "SELECT * FROM review_events WHERE issue_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
           ).all(id, limit, offset);
           send(response, 200, {
+            version,
             issue: { ...issue, offline: offline(config, issue.location, issue.status) },
             events,
           });
           return;
         }
+        checkVersion(input, version);
         const state = input.state;
         if (state !== "reviewed" && state !== "needs_review")
           throw new HttpError(400, "state must be reviewed or needs_review");

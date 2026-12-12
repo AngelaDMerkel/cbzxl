@@ -18,6 +18,7 @@ interface Run {
   error: string | null;
 }
 interface Overview {
+  issueRevision: string;
   library: { id: string; name: string; enabled: number };
   snapshotId: number | null;
   totals: {
@@ -363,7 +364,7 @@ async function refresh() {
 async function poll() {
   try {
     await refresh();
-    if (!busy && overview) await issues.refreshRetries(overview);
+    if (!busy && overview) await issues.refreshQueue(overview);
   } catch (error) {
     online = false;
     $<HTMLButtonElement>("run-button").disabled = true;
@@ -392,8 +393,8 @@ function pagination(name: string, offset: number, length: number) {
     "</div>"
   );
 }
-async function review(id: string, offset = 0) {
-  const { issue, events } = await api<{ issue: Issue; events: ReviewEvent[] }>(
+async function review(id: string, offset = 0, draft?: string) {
+  const { issue, events, version } = await api<{ issue: Issue; events: ReviewEvent[]; version: string }>(
     "issues/" + id + "?offset=" + offset,
   );
   const canRetry = issues.canRetry(issue);
@@ -439,6 +440,12 @@ async function review(id: string, offset = 0) {
       ).join("") +
       pagination("review:" + id, offset, events.length),
   );
+  const form = $<HTMLFormElement>("review-form");
+  form.dataset.version = version;
+  if (draft !== undefined) {
+    form.querySelector("textarea")!.value = draft;
+    notice("This issue changed. Check the updated details before submitting your note again.");
+  }
 }
 async function runs(offset = 0) {
   const { items } = await api<{ items: Run[] }>("runs?offset=" + offset);
@@ -639,10 +646,16 @@ document.addEventListener("submit", (event) => {
       dialog.close();
     }
     if (form.id === "review-form") {
-      await api("issues/" + form.dataset.id, "PATCH", {
-        state: values.get("state"),
-        note: values.get("note"),
-      });
+      const id = form.dataset.id!;
+      try {
+        await api("issues/" + id, "PATCH", {
+          version: form.dataset.version, state: values.get("state"), note: values.get("note"),
+        });
+      } catch (error) {
+        if (!(error instanceof Error && "status" in error && error.status === 409)) throw error;
+        await review(id, 0, form.querySelector("textarea")!.value);
+        return;
+      }
       await issues.open();
       await refresh();
     }

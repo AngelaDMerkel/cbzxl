@@ -33,6 +33,7 @@ interface Result {
   skipped: number;
 }
 interface QueueState {
+  issueRevision: string;
   current: { id: string } | null;
   previous: { id: string } | null;
   queued: number;
@@ -386,10 +387,10 @@ export function bindIssues(actions: Actions) {
       else await load();
       actions.showDialog("Needs attention", panel);
     },
-    async refreshRetries({ current, previous, queued }: QueueState) {
+    async refreshQueue({ current, previous, queued, issueRevision }: QueueState) {
       // The eligible total and version cover other pages too. The last
       // finished run catches retries that start and finish between polls.
-      const key = JSON.stringify([current?.id, previous?.id, queued, actions.library()?.enabled]);
+      const key = JSON.stringify([current?.id, previous?.id, queued, issueRevision, actions.library()?.enabled]);
       if (key !== queueKey) {
         queueKey = key;
         refreshNeeded = !!panel.closest("dialog")?.open;

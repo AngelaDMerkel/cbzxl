@@ -117,6 +117,25 @@ test("a stale rename cannot resume a library with queued lossy work", async (t) 
   assert.equal(latest.effort, 5);
 });
 
+test("a changed diagnostic rejects a stale individual decision even at the same timestamp", async (t) => {
+  const { db, request } = fixture(t);
+  db.exec("INSERT INTO issues(id,kind,message,created_at,updated_at) VALUES(1,'error','First','','')");
+  const version = async () => ((await request("GET", "/api/issues/1")).data as { version: string }).version;
+  const revision = async () => ((await request("GET", "/api/overview")).data as { issueRevision: string }).issueRevision;
+  const original = await revision();
+  const note = { state: "reviewed", note: "Verified", version: await version() };
+  const stale = await request("PATCH", "/api/issues/1", note, async () => {
+    db.exec("UPDATE issues SET message='New failure' WHERE id=1");
+  });
+  assert.equal(stale.status, 409);
+  assert.notEqual(await revision(), original);
+  assert.equal(db.prepare("SELECT state FROM issues").get()?.state, "needs_review");
+  assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()?.n, 0);
+  const current = { ...note, version: await version() };
+  assert.equal((await request("PATCH", "/api/issues/1", current)).status, 200);
+  assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()?.n, 1);
+});
+
 test("review and reopen events preserve the previous decision with its timestamp", async (t) => {
   const { db, request } = fixture(t);
   db.exec(`
