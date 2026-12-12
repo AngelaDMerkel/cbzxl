@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   lstat,
   mkdir,
@@ -57,6 +59,38 @@ export async function hashFile(
   }
   return hash.digest("hex");
 }
+const move = promisify(execFile);
+
+// Node's rename overwrites a file which arrives after the last existence
+// check. Use the system's no-clobber move on an adjacent, complete file.
+// Both BSD and GNU mv can exit successfully when they skip a collision.
+export async function renameExclusive(
+  source: string,
+  target: string,
+): Promise<void> {
+  const from = resolve(source);
+  const to = resolve(target);
+  const before = await identity(from);
+  if (String((await stat(dirname(to), { bigint: true })).dev) !== before.dev)
+    throw new Error("Publication must be staged on the destination filesystem");
+  const occupied = await lstat(to).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (occupied) throw new Error("Destination already exists: " + to);
+  const args = process.platform === "linux" ? ["-nT"] : ["-n"];
+  await move("/bin/mv", [...args, from, to], {
+    env: { LC_ALL: "C" },
+    timeout: 60000,
+    maxBuffer: 16384,
+  });
+  if (await exists(from))
+    throw new Error("Destination already exists or move was skipped: " + to);
+  const after = await identity(to);
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    throw new Error("Published file was replaced during the move: " + to);
+}
+
 export async function syncDirectory(path: string): Promise<void> {
   const handle = await open(path, "r");
   try {
