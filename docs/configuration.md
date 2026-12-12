@@ -73,7 +73,7 @@ to compare dates or expand its data table.
 
 ## Starting and pausing work
 
-The Settings page saves the library name, enabled state and encoder effort
+**Settings → Library** saves the library name, enabled state and encoder effort
 in SQLite. Clearing **Enable new runs** and saving prevents new submissions.
 Active work can finish and pending runs stay queued, including across
 restarts. Re-enable the library to resume. Use **Stop** to cancel active
@@ -81,13 +81,14 @@ work or open the run list to cancel a queued job. The queue holds up to 20
 active or pending jobs and the worker processes one archive at a time.
 
 **Start** uses lossless mode for new, changed or unsuccessful source archives.
-Run options can include all source archives and allow an explicit lossy
+**Settings → Run once** can include all source archives and allows an explicit lossy
 distance greater than zero and at most 3. Resolve deferred inputs and transfer
 conflicts before starting a lossy run. Review details allow a lossless retry
 of an available archive. Each review and reopening records the note and time.
 Reviewing an issue leaves lossy protection in place.
 
-To reduce resource use for a single job, pass `policy.threads` to
+To reduce resource use for a single job, choose **CPU threads** under
+**Run once** or pass `policy.threads` to
 `POST /api/runs`. Use a whole number from 1 through `CPU_LIMIT`. Omitting
 it uses the server limit. A lower limit applies to ImageMagick, JPEG XL
 encoding and decoding, and the number of archives inspected at once
@@ -96,8 +97,14 @@ encoding and decoding, and the number of archives inspected at once
 
 ## Scheduling runs
 
-CBZXL runs one optional schedule per library in the server process. No
-browser needs to stay open. `GET /api/schedule` returns `schedule`,
+CBZXL runs one optional schedule per library in the server process. In
+**Settings → Schedule**, select the days, time and time zone or set an hourly
+interval. Check the first run time, choose the conversion options, turn on
+**Enable schedule** and select **Save schedule**. The server must keep
+running. The browser can close. To pause just the schedule, turn the switch
+off and save.
+
+`GET /api/schedule` returns `schedule`,
 `nextRun` (a UTC timestamp) and `error`. All three are null before setup.
 
 Use `PUT /api/schedule` with a complete JSON object, `Content-Type:

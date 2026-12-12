@@ -100,13 +100,16 @@ grayscale images up to 16 bits; unsupported colour spaces stay unchanged.
 CPU threads, memory estimates, archive limits, and command timeouts are bounded;
 container memory limits provide a hard cap on native codec processes.
 
-The optional [run schedule](docs/configuration.md#scheduling-runs) supports
-selected weekdays or an hourly interval. Configure it through the API.
-Scheduling starts disabled.
+Use **Settings → Run once** to choose the archive scope, conversion mode,
+encoder effort and CPU thread limit for one job. **Settings → Schedule**
+stores independent options for [recurring runs](docs/configuration.md#scheduling-runs)
+on selected days or at an hourly interval. Scheduling starts disabled.
 
 Lossy conversion is available only through explicit run options. Previously
 lossy or uncertain imported history blocks it, and marking an issue reviewed
 does not remove that protection. No automatic quality selection,
 repair actions, notifications, or external integrations run in this version.
+The [batch API](docs/architecture.md#batch-issue-actions) supports lossless
+retries, shared review notes and reopening previously reviewed issues.
 
 See [configuration](docs/configuration.md) and [architecture](docs/architecture.md).

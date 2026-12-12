@@ -11,11 +11,12 @@ The browser bundle has no runtime dependencies.
 | `config.ts`, `files.ts` | Environment validation, path boundaries, file identities, hashes, durable writes. |
 | `database.ts`, `schema.sql` | Exclusive ownership, transactions, schema and integrity checks. |
 | `library.ts` | Job queue, archive identity/history, review records, totals, dated snapshots. |
+| `issues.ts` | Issue selection, retry eligibility and review history. |
 | `legacy-fingerprints.ts` | Match Python and Rust ZIP signatures across moves. |
 | `archive.ts` | ZIP paths, resource limits, CRC checks, reconstruction and byte verification. |
 | `codec.ts` | Supported format adapters, bounded child processes, lossless/colour verification. |
 | `worker.ts` | Discovery, policy enforcement, cancellation and orchestration. |
-| `schedule.ts` | Calculate recurring run times and enqueue due work with its saved library identity. |
+| `schedule.ts`, `recurrence.ts` | Calculate recurring run times for both browser and server and enqueue work with its saved library identity. |
 | `transfers.ts` | Durable filesystem publication and interrupted-transfer recovery. |
 | `http.ts`, `cli.ts` | Validated API, static assets, authentication, lifecycle. |
 | `migrate.ts`, `migration-cli.ts` | Legacy schema adapters and one-shot migration. |
@@ -33,8 +34,7 @@ During discovery and indexing, `GET /api/overview` includes
 `progress.scan` with the number of directories visited, archives found,
 entries indexed and blocked or deferred paths (`directories`, `found`,
 `indexed`, `skipped`). Count both indexed and skipped paths for progress.
-The total found
-can grow during discovery. At conversion, the worker removes `scan` and
+The total found can grow during discovery. At conversion, the worker removes `scan` and
 resets `startedAt` so the throughput estimate excludes time spent indexing.
 
 Extraction uses flat temporary names inside a private workspace. The reader
@@ -120,7 +120,8 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `POST /api/runs` | Enqueue `{policy:{mode,effort,distance,threads?},scope,archiveId?}`. Defaults to lossless changed-source processing. |
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
-| `GET /api/issues?state=needs_review` | Accumulated review list; `all` includes reviewed records. |
+| `GET /api/issues?state=needs_review` | Accumulated review list, optionally filtered by `kind`. Use `reviewed` for past decisions or `all` for both. |
+| `POST /api/issues/batch` | Retry, review or reopen a [selection of issues](#batch-issue-actions). |
 | `GET /api/issues/:id` | Review item and its paginated decision history. |
 | `PATCH /api/issues/:id` | Set `reviewed`/`needs_review` with a required `note`; never changes protection. |
 | `GET /api/archives/:id` | Archive evidence, paginated result and page history. |
@@ -129,3 +130,42 @@ Add a format at the codec boundary, an independent feature module at the HTTP
 boundary, or a new schema migration at the database boundary. Keep publication
 and permanent protection rules shared rather than duplicating them in routes or
 UI handlers.
+
+### Batch issue actions
+
+Fetch `GET /api/issues?state=needs_review&kind=processing_failed` to select
+one failure type. Omit `kind` for all causes. The response contains `items`,
+`total`, counts by type in `kinds`, a `version` for the matching set and
+`retryable`, the number of distinct eligible archives. Each item also has
+a boolean `retryable` flag.
+
+Send the same state, optional kind and returned version to
+`POST /api/issues/batch`. Choose either `ids` (a nonempty list of issue
+IDs) or `"all": true` for every match across pages. If the selection
+changes, HTTP 409 asks the client to reload it before acting.
+
+```json
+{
+  "action": "retry",
+  "state": "needs_review",
+  "kind": "processing_failed",
+  "version": "<version from the list response>",
+  "all": true
+}
+```
+
+- `retry` queues one lossless job for distinct failed, blocked or deferred
+  archives with recorded fingerprints. It skips pending retries, unresolved
+  transfers, unavailable paths and recovered archives. Only the stored
+  targets are inspected. CBZXL retains the protection state of the original
+  fingerprint so a later scan can also recognize unindexed copies.
+  The worker skips replacements and does not publish an incomplete library
+  snapshot. Issues stay open until reviewed.
+- `review` accepts open issues. `reopen` requires `"state": "reviewed"`.
+  Both require a single nonblank `note` of up to 4,000 characters. The
+  decision and note are recorded for every issue in one transaction.
+
+The response reports `matched`, `updated`, `queued`, `skipped` and the run
+`id` (null when no job was queued). For retries, `skipped` includes extra
+issues on the same archive. HTTP 202 means the run was queued. Read its
+actual results with `GET /api/runs/:id`.
