@@ -29,8 +29,10 @@ order in a short transaction after all file reads have settled. Conversion
 and publication still run one archive at a time.
 
 During discovery and indexing, `GET /api/overview` includes
-`progress.scan` with the number of directories visited, archives found
-and entries indexed (`directories`, `found`, `indexed`). The total found
+`progress.scan` with the number of directories visited, archives found,
+entries indexed and blocked or deferred paths (`directories`, `found`,
+`indexed`, `skipped`). Count both indexed and skipped paths for progress.
+The total found
 can grow during discovery. At conversion, the worker removes `scan` and
 resets `startedAt` so the throughput estimate excludes time spent indexing.
 

@@ -8,6 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ArchiveError,
@@ -53,7 +54,7 @@ import { publish, recoverTransfers, unchanged } from "./transfers.ts";
 export interface Progress {
   runId: string;
   stage: string;
-  scan?: { found: number; indexed: number; directories: number };
+  scan?: { found: number; indexed: number; skipped: number; directories: number };
   total: number;
   checked: number;
   fraction: number;
@@ -202,7 +203,7 @@ export class Worker {
       this.current = {
         runId: run.id,
         stage: "Scanning library",
-        scan: { found: 0, indexed: 0, directories: 0 },
+        scan: { found: 0, indexed: 0, skipped: 0, directories: 0 },
         total: 0,
         checked: 0,
         fraction: 0,
@@ -495,11 +496,17 @@ export class Worker {
           if (eligible) candidates.push(archive.id);
         }
       });
-      scan.indexed = Math.min(i + batchSize, files.length);
+      scan.indexed = seen.size - deferred;
+      scan.skipped = Math.min(i + batchSize, files.length) - scan.indexed;
     }
-    signal.throwIfAborted();
     progress.stage = "Checking library history";
+    // Let pending status and cancellation requests run before reconciliation.
+    await setImmediate();
+    signal.throwIfAborted();
     transaction(this.db, () => {
+      const markMissing = this.db.prepare(
+        "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
+      );
       for (const row of this.db
         .prepare(
           "SELECT id,path,location FROM archives WHERE library_id=? AND status<>'missing' AND location<>'quarantine'",
@@ -514,11 +521,7 @@ export class Worker {
           !seen.has(String(row["id"])) &&
           !blocked.has(join(root, String(row["path"])))
         )
-          this.db
-            .prepare(
-              "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
-            )
-            .run(now(), row["id"]!);
+          markMissing.run(now(), row["id"]!);
       }
       this.db
         .prepare("UPDATE runs SET found=? WHERE id=?")

@@ -169,6 +169,28 @@ test("sequential hash reads include the last partial buffer exactly once", async
   assert.equal(await hashFile(file), createHash("sha256").update(data).digest("hex"));
 });
 
+test("deferred paths count as skipped without inflating the indexed count", async (t) => {
+  const { config, run, worker } = await fixture(t);
+  config.threads = 1;
+  config.maxArchiveBytes = 128;
+  await fs.writeFile(join(config.source, "a.cbz"), Buffer.alloc(129));
+  await writeArchive(join(config.source, "b.cbz"), [], "");
+  const { open } = fs;
+  let scan: Progress["scan"];
+  fs.open = async (...args) => {
+    if (worker.current?.scan) scan = { ...worker.current.scan };
+    return open(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run()).status, "partial");
+    assert.deepEqual(scan, { directories: 2, found: 2, indexed: 0, skipped: 1 });
+  } finally {
+    fs.open = open;
+    syncBuiltinESMExports();
+  }
+});
+
 test("a file changing while indexed does not stop an unrelated lossless conversion run", async (t) => {
   const { db, config, run } = await fixture(t);
   const a = join(config.source, "a.cbz");
