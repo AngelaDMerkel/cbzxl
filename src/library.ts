@@ -297,7 +297,7 @@ export function recordOutcome(
 }
 // Directory mtime and ctime change whenever a book is added or replaced.
 // Use the device and inode as strings so wide filesystem IDs stay exact.
-function directoryIdentity(root: string): string {
+export function directoryIdentity(root: string): string {
   const stat = lstatSync(root, { bigint: true });
   if (!stat.isDirectory() || realpathSync.native(root) !== root)
     throw new Error("The source directory is unavailable or has moved");
@@ -310,6 +310,7 @@ export function enqueue(
   policy: Policy,
   scope: string,
   path: string | null = null,
+  scheduledIdentity?: string,
 ): string {
   if (
     !db
@@ -332,9 +333,11 @@ export function enqueue(
   const id = randomUUID();
   db.prepare(
     `INSERT INTO runs(id,library_id,library_root,library_identity,source,status,
-      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,'manual','queued',?,?,?,?)`,
+      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,?,'queued',?,?,?,?)`,
   ).run(
-    id, library.id, library.root_path, directoryIdentity(library.root_path),
+    id, library.id, library.root_path,
+    scheduledIdentity ?? directoryIdentity(library.root_path),
+    scheduledIdentity === undefined ? "manual" : "scheduled",
     json(policy), scope, path, now(),
   );
   return id;
