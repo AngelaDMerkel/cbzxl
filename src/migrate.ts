@@ -21,6 +21,7 @@ import {
   hashFile,
   identity,
   relativePath,
+  renameExclusive,
   sameIdentity,
   syncDirectory,
   syncFile,
@@ -41,6 +42,7 @@ export interface MigrationReport {
   sourceKind: string;
   sourceDigest: string;
   targetDigest?: string;
+  targetFile?: Pick<Identity, "dev" | "ino">;
   status: "dry_run" | "prepared" | "published" | "completed" | "failed";
   sourceRoot: string;
   mappings: Record<string, string>;
@@ -593,7 +595,7 @@ function importRecords(
   );
 }
 
-// A link may be visible after a crash even if the directory entry was never
+// A rename may be visible after a crash even if the directory entry was never
 // synced. Persist every ancestor that could have been created for the target,
 // up to the already-existing source ancestor or the target filesystem root.
 async function syncPublication(source: string, destination: string) {
@@ -878,6 +880,9 @@ export async function migrate(
             receipt.sourceKind !== kind ||
             !["prepared", "published", "completed"].includes(receipt.status) ||
             receipt.sourceDigest !== report.sourceDigest ||
+            (receipt.targetFile &&
+              (receipt.targetFile.dev !== destinationIdentity.dev ||
+                receipt.targetFile.ino !== destinationIdentity.ino)) ||
             receipt.targetDigest !== (await hashFile(targetPath)) ||
             receipt.sourceRoot !== report.sourceRoot ||
             json(receipt.mappings) !== json(mappings)
@@ -921,16 +926,31 @@ export async function migrate(
           const prior = JSON.parse(
             await readFile(reportPath, "utf8"),
           ) as MigrationReport;
-          if (prior.sourceDigest !== report.sourceDigest)
+          if (
+            prior.sourceDigest !== report.sourceDigest ||
+            prior.source !== sourcePath ||
+            prior.target !== targetPath ||
+            prior.sourceRoot !== report.sourceRoot ||
+            prior.status !== "prepared" ||
+            json(prior.mappings) !== json(mappings)
+          )
             throw new Error(
-              "An existing migration receipt belongs to a different source",
+              "Existing migration receipt does not match a pending publication",
             );
         }
+        destinationIdentity = await identity(staging);
+        report.targetFile = {
+          dev: destinationIdentity.dev,
+          ino: destinationIdentity.ino,
+        };
         report.status = "prepared";
         await atomicJson(reportPath, report);
         receiptIdentity = await identity(reportPath);
-        destinationIdentity = await identity(staging);
-        await fs.link(staging, targetPath);
+        // The private workspace is on the destination filesystem. Rename the
+        // complete database without replacing a late-arriving file or using a
+        // hard link, then sync both directories affected by the move.
+        await renameExclusive(staging, targetPath);
+        await syncDirectory(workspace);
       }
       if (options.dryRun) {
         return { ...report, status: "dry_run", sourceRemoved: false };

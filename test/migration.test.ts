@@ -2,10 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
-import type { PathLike } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
@@ -104,60 +103,94 @@ test("legacy receipts recover after an earlier migrator already removed the sour
   }
 });
 
-test("publication detects a changed destination and retains the original", async (t) => {
+// Faults are injected during the first sync of the renamed database. This
+// runs after a real no-replace move and before the completed receipt.
+async function atPublication(
+  f: Awaited<ReturnType<typeof fixture>>,
+  fault: (target: string) => Promise<void>,
+) {
+  const path = join(await fs.realpath(f.dir), relative(f.dir, f.target));
+  const open = fs.open;
+  let fired = false;
+  fs.open = async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === path && !fired) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        fired = true;
+        await fault(path);
+        await sync();
+      };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  try {
+    return await migrate(f);
+  } finally {
+    fs.open = open;
+    syncBuiltinESMExports();
+    assert.ok(fired, "the database must reach publication");
+  }
+}
+
+test("publication detects a changed destination and retains the original", async () => {
   const f = await fixture();
   legacy(f.source);
-  const original = await hashFile(f.source),
-    link = fs.link;
-  const publishedPath = join(await fs.realpath(f.dir), "new.db");
-  const failure = t.mock.method(
-    fs,
-    "link",
-    async (from: PathLike, to: PathLike) => {
-      await link(from, to);
-      if (String(to) === publishedPath) {
-        const published = new DatabaseSync(f.target);
+  const original = await hashFile(f.source);
+  try {
+    await assert.rejects(
+      atPublication(f, async (target) => {
+        const published = new DatabaseSync(target);
         published.exec("UPDATE archives SET size=size+1");
         published.close();
-      }
-    },
-  );
-  try {
-    await assert.rejects(migrate(f), /destination changed/i);
+      }),
+      /destination changed/i,
+    );
     assert.equal(await hashFile(f.source), original);
-    await fs.stat(f.target);
     const report = JSON.parse(
       await fs.readFile(f.target + ".migration.json", "utf8"),
     );
     assert.equal(report.sourceRemoved, false);
   } finally {
-    failure.mock.restore();
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
 
-test("publication detects a replaced inode even with identical bytes", async (t) => {
+test("publication and retry reject a replaced inode even with identical bytes", async () => {
   const f = await fixture();
   legacy(f.source);
-  const original = await hashFile(f.source),
-    link = fs.link;
-  const publishedPath = join(await fs.realpath(f.dir), "new.db");
-  const failure = t.mock.method(
-    fs,
-    "link",
-    async (from: PathLike, to: PathLike) => {
-      await link(from, to);
-      if (String(to) === publishedPath) {
-        await fs.copyFile(to, publishedPath + ".replacement");
-        await fs.rename(publishedPath + ".replacement", to);
-      }
-    },
-  );
+  const original = await hashFile(f.source);
   try {
-    await assert.rejects(migrate(f), /destination changed/i);
+    await assert.rejects(
+      atPublication(f, async (target) => {
+        await fs.copyFile(target, target + ".replacement");
+        await fs.rename(target + ".replacement", target);
+      }),
+      /destination changed/i,
+    );
+    await assert.rejects(migrate(f), /receipt changed/i);
     assert.equal(await hashFile(f.source), original);
   } finally {
-    failure.mock.restore();
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a substituted migration receipt survives without being overwritten", async () => {
+  const f = await fixture();
+  legacy(f.source);
+  try {
+    const receipt = f.target + ".migration.json";
+    await assert.rejects(
+      atPublication(f, async () => {
+        await fs.writeFile(receipt + ".replacement", "retain this replacement");
+        await fs.rename(receipt + ".replacement", receipt);
+      }),
+      /receipt changed/i,
+    );
+    assert.equal(await fs.readFile(receipt, "utf8"), "retain this replacement");
+    await fs.stat(f.source);
+  } finally {
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
@@ -216,29 +249,67 @@ test("captured Python v3 schema and real Rust v5 schema remain valid migration i
   }
 });
 
-test("interruption immediately after publication retains a durable receipt for recovery", async (t) => {
+test("an empty migrated library publishes and recovers on storage without hard links", async (t) => {
   const f = await fixture();
-  legacy(f.source);
-  const link = fs.link;
-  const failure = t.mock.method(
-    fs,
-    "link",
-    async (from: PathLike, to: PathLike) => {
-      await link(from, to);
-      throw new Error("simulated interruption after publish");
-    },
-  );
   try {
-    await assert.rejects(migrate(f), /interruption/);
+    await fs.mkdir(f.sourceRoot);
+    legacy(f.source);
+    const db = new DatabaseSync(f.source);
+    db.exec(
+      "DELETE FROM converted_archives; DELETE FROM archive_results; DELETE FROM runs",
+    );
+    db.close();
+    const before = await hashFile(f.source);
+    const links = t.mock.method(fs, "link", async () => {
+      throw Object.assign(new Error("No hard links"), { code: "EOPNOTSUPP" });
+    });
+    await assert.rejects(
+      atPublication(f, async () => {
+        throw new Error("interruption after rename");
+      }),
+      /interruption after rename/,
+    );
     const report = JSON.parse(
       await fs.readFile(f.target + ".migration.json", "utf8"),
     );
     assert.equal(report.status, "prepared");
-    await fs.stat(f.source);
-    failure.mock.restore();
+    const published = await hashFile(f.target);
+    const retry = await migrate(f);
+    assert.equal(retry.status, "completed");
+    assert.equal(retry.counts.archives, 0);
+    assert.equal(await hashFile(f.target), published);
+    assert.equal(await hashFile(f.source), before);
+    assert.equal(links.mock.callCount(), 0);
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a competing destination arriving after preparation is never replaced", async () => {
+  const f = await fixture();
+  legacy(f.source);
+  const original = await hashFile(f.source);
+  const receipt = join(await fs.realpath(f.dir), "new.db.migration.json");
+  const rename = fs.rename;
+  let arrived = false;
+  try {
+    fs.rename = async (from, to) => {
+      await rename(from, to);
+      if (String(to) === receipt && !arrived) {
+        await fs.writeFile(f.target, "another database", { flag: "wx" });
+        arrived = true;
+      }
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(migrate(f), /destination already exists/i);
+    assert.ok(arrived);
+    assert.equal(await hashFile(f.source), original);
+    assert.equal(await fs.readFile(f.target, "utf8"), "another database");
+    await fs.rename(f.target, f.target + ".saved");
     assert.equal((await migrate(f)).status, "completed");
   } finally {
-    failure.mock.restore();
+    fs.rename = rename;
+    syncBuiltinESMExports();
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
@@ -628,28 +699,20 @@ test("Python page links fall back to normalized run paths without archive IDs", 
   }
 });
 
-test("a visible target after an interrupted link requires durable file and ancestor sync before cleanup", async (t) => {
+test("a visible target after interrupted rename requires durable file and ancestor sync", async () => {
   const f = await fixture();
   f.target = join(f.dir, "new", "nested", "target.db");
   legacy(f.source);
   const before = await hashFile(f.source);
-  const link = fs.link;
-  const failure = t.mock.method(
-    fs,
-    "link",
-    async (from: PathLike, to: PathLike) => {
-      await link(from, to);
-      throw new Error("interrupted immediately after link");
-    },
-  );
   const open = fs.open;
   try {
     const options = f;
     await assert.rejects(
-      migrate(options),
-      /interrupted immediately after link/,
+      atPublication(f, async () => {
+        throw new Error("interrupted immediately after rename");
+      }),
+      /interrupted immediately after rename/,
     );
-    failure.mock.restore();
     const target = await fs.realpath(f.target);
     const directory = dirname(target);
     const parent = dirname(directory);
@@ -679,7 +742,6 @@ test("a visible target after an interrupted link requires durable file and ances
     assert.equal((await migrate(options)).sourceRemoved, false);
     assert.equal(await hashFile(f.source), before);
   } finally {
-    failure.mock.restore();
     fs.open = open;
     syncBuiltinESMExports();
     await fs.rm(f.dir, { recursive: true, force: true });
@@ -716,22 +778,22 @@ test("a different database substituted immediately after opening cannot authoriz
   }
 });
 
-test("closing a rejected snapshot preserves replacement WAL and SHM files", async (t) => {
+test("closing a rejected snapshot preserves replacement WAL and SHM files", async () => {
   const f = await fixture();
   try {
     legacy(f.source);
     await interruptedWalWriter(f.source);
     const before = await hashFile(f.source);
-    const link = fs.link;
     const replacement = "replacement sidecar";
-    t.mock.method(fs, "link", async (from: PathLike, to: PathLike) => {
-      await link(from, to);
-      for (const suffix of ["-wal", "-shm"]) {
-        await fs.rename(f.source + suffix, f.source + ".saved" + suffix);
-        await fs.writeFile(f.source + suffix, replacement);
-      }
-    });
-    await assert.rejects(migrate(f), /Source changed during migration/);
+    await assert.rejects(
+      atPublication(f, async () => {
+        for (const suffix of ["-wal", "-shm"]) {
+          await fs.rename(f.source + suffix, f.source + ".saved" + suffix);
+          await fs.writeFile(f.source + suffix, replacement);
+        }
+      }),
+      /Source changed during migration/,
+    );
     assert.equal(await hashFile(f.source), before);
     for (const suffix of ["-wal", "-shm"])
       assert.equal(await fs.readFile(f.source + suffix, "utf8"), replacement);
