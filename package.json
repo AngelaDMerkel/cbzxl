@@ -17,6 +17,7 @@
     "migrate": "node --env-file-if-exists=.env src/migration-cli.ts"
   },
   "dependencies": {
+    "@noble/hashes": "2.5.0",
     "yauzl": "3.4.0",
     "yazl": "3.3.1"
   },
