@@ -150,5 +150,8 @@ policy and registry responses with command doubles.
   communicating the breaking changes. Thereafter only the latest stable
   GitHub Release in that major can update `stable` and `latest`. Record the
   two immutable digests and previous rollback pair in the release notes.
-  A failed promotion can leave only one tag updated. Verify both references
-  and retry the failed promotion with the same tested indexes.
+  A failed promotion attempts to restore previous moving tags after checking
+  their current digests. First-time aliases have no previous digest, and a
+  concurrent update may prevent rollback. Inspect the promotion summary,
+  verify both references and retry failed jobs with the same tested indexes.
+  Stale retries stop if the aliases are partially updated.
