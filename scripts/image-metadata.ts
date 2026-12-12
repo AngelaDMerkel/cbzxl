@@ -28,12 +28,13 @@ export function imageMetadata(
       );
     return { version, immutable: version, stable: !release.prerelease };
   }
-  return {
-    version: version + "-dev." + revision,
-    immutable:
-      event === "push" && ref === "refs/heads/main" ? "sha-" + revision : "",
-    stable: false,
-  };
+  if (event === "push" && ref === "refs/heads/main")
+    return {
+      version: version + "-main." + revision,
+      immutable: "sha-" + revision,
+      stable: false,
+    };
+  return { version: "", immutable: "", stable: false };
 }
 
 if (import.meta.main) {

@@ -2,6 +2,32 @@
 # Promote only the two indexes that passed anonymous, native pull tests.
 set -euo pipefail
 : "${IMMUTABLE:?}" "${APP_DIGEST:?}" "${MIGRATOR_DIGEST:?}"
+# Validate the event before reading or assigning even an immutable tag.
+eligible_event() {
+  case "$GITHUB_EVENT_NAME" in
+    push)
+      [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ &&
+         "$IMMUTABLE" == "sha-$GITHUB_SHA" ]]
+      ;;
+    release)
+      [[ "$GITHUB_REF" == "refs/tags/$GITHUB_REF_NAME" &&
+         "$IMMUTABLE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ &&
+         ( "$GITHUB_REF_NAME" == "$IMMUTABLE" || "$GITHUB_REF_NAME" == "v$IMMUTABLE" ) ]] || return 1
+      jq -e --arg tag "$GITHUB_REF_NAME" --arg stable "$STABLE" '
+        .action == "published" and .release.draft == false and .release.tag_name == $tag and
+        .release.prerelease == ($tag | contains("-")) and
+        ((.release.prerelease == false and $stable == "true") or
+         (.release.prerelease == true and $stable == "false"))
+      ' "$GITHUB_EVENT_PATH" >/dev/null
+      ;;
+    *) return 1 ;;
+  esac
+}
+if ! eligible_event; then
+  echo "::error::Only pushes to main and matching published releases can promote images." >&2
+  exit 1
+fi
+
 owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
 images=("ghcr.io/$owner/cbzxl" "ghcr.io/$owner/cbzxl-migrate")
 digests=("$APP_DIGEST" "$MIGRATOR_DIGEST")
@@ -56,7 +82,7 @@ for i in 0 1; do
 done
 
 if [[ $GITHUB_EVENT_NAME == push ]]; then
-  tags=(dev)
+  tags=(main)
   eligible=$GITHUB_SHA
   lookup=("repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
 elif [[ $STABLE == true && $PROMOTE_MAJOR == "${IMMUTABLE%%.*}" ]]; then

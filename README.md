@@ -29,7 +29,11 @@ docker compose up --build -d cbzxl
 Open [localhost:5000](http://localhost:5000). Compose binds to loopback by
 default. Before sharing access, configure `API_TOKEN`, list the proxy hostname
 in `ALLOWED_HOSTS` and terminate HTTPS at the proxy. See [container operations](docs/containers.md)
-for mounts, resource limits and the pull-only GHCR deployment option.
+for mounts, resource limits and the [pull-only GHCR deployment option](docs/containers.md#pull-verified-images).
+
+Each successful merge build on `main` publishes two multi-platform images,
+`ghcr.io/angeladmerkel/cbzxl:main` and `ghcr.io/angeladmerkel/cbzxl-migrate:main`.
+Use a matching pair of full commit tags or digests to pin a deployment.
 
 With only `SOURCE_DIR`, optimized results replace their source in place.
 Hard links are unnecessary. For uploads over SMB, a temporary filename
@@ -83,10 +87,11 @@ node test/browser.ts
 ```
 
 Tests use disposable databases and generated images, including real codec
-round trips and interrupted publication. CI runs the Linux suite and both
-container smoke tests on AMD64 and ARM64. It rehearses the v5 upgrade and
-tests the browser on AMD64. The [release guide](docs/containers.md#releasing-both-images)
-describes the publication gates and the separate application and migration packages.
+round trips and interrupted publication. Pull requests into `main` run the
+AMD64 and ARM64 checks without building container images. After a merge,
+both test jobs must pass before either architecture builds images. The
+[release guide](docs/containers.md#releasing-both-images) describes the
+container smoke tests, v5 upgrade rehearsal, scans and GHCR publication.
 
 This version processes local CBZ files with ordinary stored/deflated ZIP
 entries. Encrypted archives, unsupported ZIP compression, and multi-frame images

@@ -78,17 +78,22 @@ Use `/health` for readiness and `/live` for process liveness.
 
 ## Pull verified images
 
-Use this option only after a matching pair of v6 indexes has been published
-and verified. Until then, build locally. Pin existing v5 deployments to a
-known v5 digest and follow the [upgrade guide](migration.md#upgrade-the-v5-compose-named-volume)
-before switching major versions. Do not reuse the old Compose file.
+Pin existing v5 deployments to a known v5 digest and follow the
+[upgrade guide](migration.md#upgrade-the-v5-compose-named-volume) before
+switching major versions. Use the v6 Compose files with Docker Compose
+v2.24.4 or newer. The registry overlay removes local builds and requires
+both references.
 
-Set `CBZXL_IMAGE` and `CBZXL_MIGRATE_IMAGE` in `.env` to the matched app
-and migrator references recorded in the promotion job summary. Prefer
-`ghcr.io/angeladmerkel/cbzxl@sha256:…` and
-`ghcr.io/angeladmerkel/cbzxl-migrate@sha256:…`.
-Use Docker Compose v2.24.4 or newer. The registry overlay removes local
-builds and requires both references.
+To follow the latest verified merge, set both references in `.env`.
+
+```dotenv
+CBZXL_IMAGE=ghcr.io/angeladmerkel/cbzxl:main
+CBZXL_MIGRATE_IMAGE=ghcr.io/angeladmerkel/cbzxl-migrate:main
+```
+
+The old `:dev` tags no longer advance. For a repeatable deployment substitute
+`:sha-<full-commit>` on both images, or copy each image's distinct
+`@sha256:…` reference from the same successful publish job summary.
 
 ```sh
 export COMPOSE_FILE=docker-compose.yml:docker-compose.registry.yml
@@ -121,17 +126,21 @@ policy and registry responses with command doubles.
 
 ## Releasing both images
 
-- PRs, scheduled checks and manual runs validate without publishing. Every
-  native Ubuntu AMD64 and ARM64 job builds both images, checks real conversion
-  and a Compose v5 upgrade and scans the tested archives. The AMD64 job also
-  runs the authenticated Chromium test and a pnpm advisory check.
-- Each run keeps Trivy JSON reports and CycloneDX SBOMs in the per-platform
-  reports artifacts for 30 days. Review unfixed distribution advisories there.
-  High and critical findings with listed fixes block publication. The weekly
-  build refreshes OS packages. Review Dependabot PRs, the scanner and linter
-  digest pins and upstream advisories weekly.
+- Development branch pushes do not start the workflow. PRs targeting `main`
+  run the two required test jobs. They use the prebuilt Node base for codec
+  tests and do not build or publish CBZXL containers. AMD64 also runs the
+  authenticated browser test and the pnpm advisory check.
+- Every merge into `main` reruns the tests on the merged commit. When **both**
+  native test jobs pass, the AMD64 and ARM64 build jobs create the app and
+  migration images, exercise real conversion, rehearse a Compose v5 upgrade
+  and scan the resulting archives. Publishing waits for both build jobs.
+- Manual checks on `main` run tests only. The weekly check also rescans the
+  already published `:main` images. Builds and weekly scans retain Trivy JSON
+  reports and CycloneDX SBOMs for 30 days. High and critical findings with
+  listed fixes block publication. Review Dependabot PRs, scanner and linter
+  digest pins and outstanding distribution advisories weekly.
 - Protected main pushes publish a full `sha-<commit>` pair. Only the current
-  main head can update `dev`. A published GitHub Release must reference a
+  main head can update `:main`. A published GitHub Release must reference a
   protected tag on main history matching the package version, optionally
   prefixed with `v`. Mark prereleases accordingly. Release images use the
   numeric package version including any prerelease suffix. Existing immutable

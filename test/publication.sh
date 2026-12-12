@@ -11,10 +11,14 @@ export calls="$tmp/calls" registry="$tmp/registry"
 mkdir "$registry"
 export X86="sha256:$(printf '1%.0s' {1..64})" ARM="sha256:$(printf '2%.0s' {1..64})"
 export APP_DIGEST="sha256:$(printf '3%.0s' {1..64})" MIGRATOR_DIGEST="sha256:$(printf '4%.0s' {1..64})"
+export GITHUB_REF=refs/tags/v6.0.0 GITHUB_REF_PROTECTED=true
+export GITHUB_EVENT_PATH="$tmp/event.json" traffic="$tmp/traffic"
+echo '{"action":"published","release":{"tag_name":"v6.0.0","draft":false,"prerelease":false}}' > "$GITHUB_EVENT_PATH"
 export GITHUB_EVENT_NAME=release GITHUB_REF_NAME=v6.0.0 STABLE=true IMMUTABLE=6.0.0 PROMOTE_MAJOR=""
 cat > "$tmp/docker" <<'STUB'
 #!/usr/bin/env bash
 set -eu
+echo "docker $*" >> "$traffic"
 case "$1 $2" in
   "load -i"|"tag "*|"push "*) exit 0 ;;
   "image inspect")
@@ -32,7 +36,7 @@ if [[ "$3" == create ]]; then
   if [[ "${FAIL_TAG:-}" == "${5##*/}" && "${6#*@}" == "$MIGRATOR_DIGEST" ]]; then
     case "${FAIL_PHASE:-before}" in
       after) echo "$MIGRATOR_DIGEST" > "$registry/${5##*/}" ;;
-      concurrent) echo "$OTHER" > "$registry/cbzxl:dev" ;;
+      concurrent) echo "$OTHER" > "$registry/cbzxl:main" ;;
     esac
     exit 1
   fi
@@ -65,10 +69,35 @@ fi
 STUB
 cat > "$tmp/gh" <<'STUB'
 #!/usr/bin/env bash
+echo "gh $*" >> "$traffic"
 if [[ "$2" == */releases/latest ]]; then echo "${LATEST_RELEASE:-$GITHUB_REF_NAME}"; else echo "${HEAD_SHA:-$GITHUB_SHA}"; fi
 STUB
 chmod +x "$tmp/docker" "$tmp/gh"
 export PATH="$tmp:$PATH"
+
+# Reject ineligible events before even inspecting an immutable registry tag.
+expect_refusal() {
+  : > "$traffic"
+  if bash scripts/promote-images.sh >"$tmp/log" 2>&1; then
+    echo "Unexpected promotion for $GITHUB_EVENT_NAME $GITHUB_REF" >&2
+    exit 1
+  fi
+  test ! -s "$traffic"
+}
+for ref in refs/heads/dev refs/heads/dev/fix refs/heads/develop refs/heads/feature refs/tags/v6.0.0; do
+  GITHUB_EVENT_NAME=push GITHUB_REF="$ref" GITHUB_REF_NAME="${ref#refs/*/}" IMMUTABLE="sha-$GITHUB_SHA" expect_refusal
+done
+for event in pull_request pull_request_target workflow_dispatch schedule; do
+  GITHUB_EVENT_NAME="$event" GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main IMMUTABLE="sha-$GITHUB_SHA" expect_refusal
+done
+GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main IMMUTABLE=dev expect_refusal
+GITHUB_REF=refs/heads/dev expect_refusal
+jq '.action = "edited"' "$GITHUB_EVENT_PATH" > "$tmp/edited.json"
+GITHUB_EVENT_PATH="$tmp/edited.json" expect_refusal
+jq '.release.draft = true' "$GITHUB_EVENT_PATH" > "$tmp/draft.json"
+GITHUB_EVENT_PATH="$tmp/draft.json" expect_refusal
+STABLE=false expect_refusal
+IMMUTABLE=dev expect_refusal
 for arch in amd64 arm64; do
   dir="$tmp/images-$arch"
   mkdir "$dir"
@@ -109,11 +138,23 @@ grep -Fxq "ghcr.io/testowner/cbzxl-migrate:6.0.0" "$calls"
 PROMOTE_MAJOR=6 bash scripts/promote-images.sh
 test "$(grep -c ':latest$' "$calls")" -eq 2
 test "$(grep -c ':stable$' "$calls")" -eq 2
-export GITHUB_EVENT_NAME=push IMMUTABLE="sha-$GITHUB_SHA"
+# A prerelease receives only the numeric version even with major opt-in.
+jq '.release.tag_name="6.0.1-rc.1" | .release.prerelease=true' "$GITHUB_EVENT_PATH" > "$tmp/prerelease.json"
+: > "$calls"
+GITHUB_EVENT_PATH="$tmp/prerelease.json" GITHUB_REF=refs/tags/6.0.1-rc.1 GITHUB_REF_NAME=6.0.1-rc.1 \
+  STABLE=false IMMUTABLE=6.0.1-rc.1 PROMOTE_MAJOR=6 bash scripts/promote-images.sh
+test "$(wc -l < "$calls")" -eq 2
+test "$(grep -Fc ':6.0.1-rc.1' "$calls")" -eq 2
+
+export GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main IMMUTABLE="sha-$GITHUB_SHA"
 HEAD_SHA=newer bash scripts/promote-images.sh
-if grep -q ':dev$' "$calls"; then exit 1; fi
+if grep -q ':main$' "$calls"; then exit 1; fi
 bash scripts/promote-images.sh
-test "$(grep -c ':dev$' "$calls")" -eq 2
+test "$(grep -c ':main$' "$calls")" -eq 2
+for product in cbzxl cbzxl-migrate; do
+  grep -Fxq "ghcr.io/testowner/$product:sha-$GITHUB_SHA" "$calls"
+  grep -Fxq "ghcr.io/testowner/$product:main" "$calls"
+done
 # Seed a previously published pair. A failed request can either leave the
 # server unchanged or lose the response after the remote write succeeded.
 seed_pair() {
@@ -131,42 +172,42 @@ expect_failure() {
   fi
 }
 for phase in before after; do
-  seed_pair dev
-  FAIL_TAG=cbzxl-migrate:dev FAIL_PHASE="$phase" expect_failure
-  check_previous dev
+  seed_pair main
+  FAIL_TAG=cbzxl-migrate:main FAIL_PHASE="$phase" expect_failure
+  check_previous main
   : > "$calls"
   HEAD_SHA=newer bash scripts/promote-images.sh
   test ! -s "$calls"
 done
 
 # A stale retry must also fail when both names exist but just one was advanced.
-echo "$APP_DIGEST" > "$registry/cbzxl:dev"
+echo "$APP_DIGEST" > "$registry/cbzxl:main"
 HEAD_SHA=newer expect_failure
 grep -q "incomplete alias set" "$tmp/log"
 test ! -s "$calls"
-seed_pair dev
+seed_pair main
 
 # A concurrent publisher won the race. Rollback must preserve their write.
 export OTHER="sha256:$(printf '5%.0s' {1..64})"
-FAIL_TAG=cbzxl-migrate:dev FAIL_PHASE=concurrent expect_failure
-test "$(cat "$registry/cbzxl:dev")" = "$OTHER"
+FAIL_TAG=cbzxl-migrate:main FAIL_PHASE=concurrent expect_failure
+test "$(cat "$registry/cbzxl:main")" = "$OTHER"
 
 # No old tag exists to restore on the very first promotion. A stale retry
 # must flag the split pair. A current retry can fill just the missing half.
-rm "$registry/cbzxl:dev" "$registry/cbzxl-migrate:dev"
-FAIL_TAG=cbzxl-migrate:dev expect_failure
+rm "$registry/cbzxl:main" "$registry/cbzxl-migrate:main"
+FAIL_TAG=cbzxl-migrate:main expect_failure
 grep -q "Cannot safely restore" "$tmp/log"
-test "$(cat "$registry/cbzxl:dev")" = "$APP_DIGEST"
-test ! -e "$registry/cbzxl-migrate:dev"
+test "$(cat "$registry/cbzxl:main")" = "$APP_DIGEST"
+test ! -e "$registry/cbzxl-migrate:main"
 : > "$calls"
 HEAD_SHA=newer expect_failure
 test ! -s "$calls"
 bash scripts/promote-images.sh
-test "$(cat "$calls")" = "ghcr.io/testowner/cbzxl-migrate:dev"
+test "$(cat "$calls")" = "ghcr.io/testowner/cbzxl-migrate:main"
 
 # Release aliases move together. Roll back all four on the last write and
 # refuse a stale retry of a previously interrupted release.
-export GITHUB_EVENT_NAME=release IMMUTABLE=6.0.0 PROMOTE_MAJOR=6
+export GITHUB_EVENT_NAME=release GITHUB_REF=refs/tags/v6.0.0 GITHUB_REF_NAME=v6.0.0 IMMUTABLE=6.0.0 PROMOTE_MAJOR=6
 seed_pair stable
 seed_pair latest
 FAIL_TAG=cbzxl-migrate:latest FAIL_PHASE=after expect_failure
@@ -179,4 +220,8 @@ for tag in stable latest; do
   test ! -s "$calls"
   seed_pair "$tag"
 done
-echo "Verified checksums, immutable tags, stale-pair detection and moving-tag rollback."
+if grep -Eq ':dev( |$)' "$traffic"; then
+  echo "Unexpected development alias in publication commands" >&2
+  exit 1
+fi
+echo "Verified trusted main and release publication, immutable tags, stale-pair detection and rollback."
