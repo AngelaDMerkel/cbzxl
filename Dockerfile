@@ -22,6 +22,8 @@ FROM build AS production-dependencies
 RUN pnpm prune --prod
 
 FROM tools AS runtime
+# No runtime dependency installation. Drop the bundled npm dependency tree.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 ARG REVISION=development
 ARG VERSION=development
 ARG SOURCE=https://github.com/AngelaDMerkel/cbzxl

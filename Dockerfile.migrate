@@ -1,5 +1,7 @@
 FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
+# No runtime dependency installation. Drop the bundled npm dependency tree.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 ARG REVISION=development
 ARG VERSION=development
 ARG SOURCE=https://github.com/AngelaDMerkel/cbzxl
