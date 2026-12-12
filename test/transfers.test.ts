@@ -7,7 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeArchive } from "../src/archive.ts";
 import { findTools } from "../src/codec.ts";
-import { configFromEnv, parsePolicy, prepareDirectories } from "../src/config.ts";
+import {
+  configFromEnv,
+  parsePolicy,
+  prepareDirectories,
+} from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
 import { exists, hashFile } from "../src/files.ts";
 import { activeLibrary, enqueue } from "../src/library.ts";
@@ -49,24 +53,39 @@ async function fixture(t: TestContext, converted = false) {
   async function book(path: string, edition = "Original") {
     const page = join(root, "page.bmp");
     execFileSync(tools.imagemagick, [
-      "-size", "256x256", "gradient:blue-white", "-depth", "8", page,
+      "-size",
+      "256x256",
+      "gradient:blue-white",
+      "-depth",
+      "8",
+      page,
     ]);
-    await writeArchive(path, [{
-      name: "page.bmp",
-      path: page,
-      directory: false,
-      size: (await fs.stat(page)).size,
-      hash: await hashFile(page),
-      format: "BMP",
-      mtime: new Date(),
-      mode: 0o100644,
-      compressed: false,
-      comment: "",
-    }], edition);
+    await writeArchive(
+      path,
+      [
+        {
+          name: "page.bmp",
+          path: page,
+          directory: false,
+          size: (await fs.stat(page)).size,
+          hash: await hashFile(page),
+          format: "BMP",
+          mtime: new Date(),
+          mode: 0o100644,
+          compressed: false,
+          comment: "",
+        },
+      ],
+      edition,
+    );
     return hashFile(path);
   }
   return {
-    root, config, db, book, run,
+    root,
+    config,
+    db,
+    book,
+    run,
     source: join(config.source, "series/book.cbz"),
     target: join(config.converted ?? config.quarantine!, "series/book.cbz"),
   };
@@ -102,27 +121,35 @@ for (const part of ["file", "directory", "parent"]) {
   test(`recovery preserves the source until the destination ${part} is synced`, async (t) => {
     const { config, db, source, target, run } = await fixture(t);
     await fs.writeFile(source, invalid);
-    const failurePath = part === "file" ? target
-      : part === "directory" ? join(config.quarantine!, "series")
-      : config.quarantine!;
+    const failurePath =
+      part === "file"
+        ? target
+        : part === "directory"
+          ? join(config.quarantine!, "series")
+          : config.quarantine!;
     let attempts = 0;
-    await duringOpen(async (path, handle) => {
-      if (path === failurePath) {
-        handle.sync = async () => {
-          attempts++;
-          throw Object.assign(new Error("Simulated sync failure"), { code: "EIO" });
-        };
-      }
-    }, async () => {
-      await run();
-      assert.ok(attempts > 0);
-      assert.ok(await exists(source));
-      assert.ok(await exists(target));
-      const blocked = await recoverTransfers(db, config);
-      assert.ok(await exists(source));
-      assert.ok(blocked.has(source));
-      assert.equal(attempts, 2);
-    });
+    await duringOpen(
+      async (path, handle) => {
+        if (path === failurePath) {
+          handle.sync = async () => {
+            attempts++;
+            throw Object.assign(new Error("Simulated sync failure"), {
+              code: "EIO",
+            });
+          };
+        }
+      },
+      async () => {
+        await run();
+        assert.ok(attempts > 0);
+        assert.ok(await exists(source));
+        assert.ok(await exists(target));
+        const blocked = await recoverTransfers(db, config);
+        assert.ok(await exists(source));
+        assert.ok(blocked.has(source));
+        assert.equal(attempts, 2);
+      },
+    );
     assert.equal((await recoverTransfers(db, config)).size, 0);
     assert.equal(await exists(source), false);
     assert.equal(await fs.readFile(target, "utf8"), invalid);
@@ -141,10 +168,15 @@ test("returning an inspected book to source permits a second quarantine without 
   assert.equal((await recoverTransfers(db, config)).size, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM transfers").get()!.n, 0);
   assert.equal(
-    db.prepare("SELECT count(*) AS n FROM results WHERE outcome='quarantined'").get()!.n,
+    db
+      .prepare("SELECT count(*) AS n FROM results WHERE outcome='quarantined'")
+      .get()!.n,
     2,
   );
-  assert.equal(db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status, "missing");
+  assert.equal(
+    db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status,
+    "missing",
+  );
   assert.ok(db.prepare("SELECT 1 FROM issues WHERE archive_id=?").get(first));
   assert.equal(await fs.readFile(target, "utf8"), invalid);
 });
@@ -153,21 +185,28 @@ test("recovery resolves prior quarantine collisions after source and staging rem
   const { config, db, source, target, run } = await fixture(t);
   await fs.writeFile(source, invalid);
   await duringOpen(async (path, handle) => {
-    if (path === target) handle.sync = async () => { throw new Error("Interrupted"); };
+    if (path === target)
+      handle.sync = async () => {
+        throw new Error("Interrupted");
+      };
   }, run);
-  const temporary = db.prepare("SELECT temporary_path FROM transfers").get()!.temporary_path;
+  const temporary = db.prepare("SELECT temporary_path FROM transfers").get()!
+    .temporary_path;
   // Reproduce a legacy transfer that deleted the files before the history
   // update failed with a duplicate archive_active_path.
-  await fs.unlink(String(temporary));
+  assert.equal(await exists(String(temporary)), false);
   await fs.unlink(source);
   db.exec(
     "INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at) " +
-    "SELECT 'old',library_id,path,'quarantine','quarantined',created_at,updated_at FROM archives",
+      "SELECT 'old',library_id,path,'quarantine','quarantined',created_at,updated_at FROM archives",
   );
   assert.equal((await recoverTransfers(db, config)).size, 0);
   assert.equal((await recoverTransfers(db, config)).size, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
-  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "missing");
+  assert.equal(
+    db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status,
+    "missing",
+  );
   assert.equal(await fs.readFile(target, "utf8"), invalid);
 });
 
@@ -178,8 +217,11 @@ test("in-place publication preserves an edition arriving during staged verificat
   const replacementHash = await book(replacement, "New edition");
   let replaced = false;
   const result = await duringOpen(async (path) => {
-    if (!replaced && path.endsWith(".tmp") &&
-        db.prepare("SELECT 1 FROM transfers WHERE state='prepared'").get()) {
+    if (
+      !replaced &&
+      path.endsWith(".tmp") &&
+      db.prepare("SELECT 1 FROM transfers WHERE state='prepared'").get()
+    ) {
       replaced = true;
       await fs.rename(replacement, source);
     }
@@ -209,14 +251,19 @@ for (const competing of [false, true]) {
   test(`interruption after moving the original, competing new source ${competing}`, async (t) => {
     const { config, db, book, source, run } = await fixture(t);
     const sourceHash = await book(source);
-    const link = fs.link;
-    const mock = t.mock.method(fs, "link", async (from: string, to: string) => {
-      if (to === source) {
-        if (competing) await fs.writeFile(source, "New edition", { flag: "wx" });
-        else throw new Error("Simulated interruption before publication");
-      }
-      await link(from, to);
-    });
+    const rename = fs.rename;
+    const mock = t.mock.method(
+      fs,
+      "rename",
+      async (from: string, to: string) => {
+        await rename(from, to);
+        if (from === source) {
+          if (competing)
+            await fs.writeFile(source, "New edition", { flag: "wx" });
+          else throw new Error("Simulated interruption before publication");
+        }
+      },
+    );
     assert.equal((await run()).optimized, 0);
     mock.mock.restore();
     const payload = db.prepare("SELECT payload_json FROM transfers").get()!;
@@ -239,14 +286,20 @@ for (const competing of [false, true]) {
 for (const converted of [false, true]) {
   for (const replace of [false, true]) {
     test(`${converted ? "conversion" : "quarantine"} preserves the source if the target is ${replace ? "replaced" : "removed"} during its final hash`, async (t) => {
-      const { config, db, book, source, target, run } = await fixture(t, converted);
+      const { config, db, book, source, target, run } = await fixture(
+        t,
+        converted,
+      );
       if (converted) await book(source);
       else await fs.writeFile(source, invalid);
       const original = await hashFile(source);
       let removed = false;
       const result = await duringOpen(async (path) => {
-        if (!removed && path === source &&
-            db.prepare("SELECT 1 FROM transfers WHERE state='published'").get()) {
+        if (
+          !removed &&
+          path === source &&
+          db.prepare("SELECT 1 FROM transfers WHERE state='published'").get()
+        ) {
           removed = true;
           await fs.unlink(target);
           if (replace) await fs.writeFile(target, "New file", { flag: "wx" });
@@ -256,7 +309,7 @@ for (const converted of [false, true]) {
       assert.equal(result.status, "interrupted");
       assert.equal(await hashFile(source), original);
       const transfer = db.prepare("SELECT * FROM transfers").get()!;
-      assert.equal(await hashFile(String(transfer.temporary_path)), transfer.target_hash);
+      assert.equal(await exists(String(transfer.temporary_path)), false);
       const blocked = await recoverTransfers(db, config);
       if (replace) {
         assert.ok(blocked.has(source));
@@ -264,48 +317,58 @@ for (const converted of [false, true]) {
         assert.equal(await hashFile(source), original);
       } else {
         assert.equal(blocked.size, 0);
-        assert.equal(await hashFile(target), transfer.target_hash);
+        assert.equal(await hashFile(source), original);
+        assert.equal(
+          db.prepare("SELECT count(*) AS n FROM transfers").get()!.n,
+          0,
+        );
+        assert.equal((await run()).checked, 1);
+        assert.equal(await exists(target), true);
         assert.equal(await exists(source), false);
       }
     });
   }
 }
 
-for (const suffix of [".tmp", "/original"]) {
-  test(`interrupted cleanup of ${suffix} cannot replay history or remove a new source`, async (t) => {
-    const { config, db, book, source, target, run } = await fixture(t, true);
-    await book(source);
-    const unlink = fs.unlink;
-    const mock = t.mock.method(fs, "unlink", async (path: string) => {
-      if (path.endsWith(suffix)) throw new Error("Interrupted cleanup");
-      await unlink(path);
-    });
-    assert.equal((await run()).optimized, 1);
-    assert.equal(db.prepare("SELECT state FROM transfers").get()!.state, "committed");
-    const published = await hashFile(target);
-    await fs.writeFile(source, "New edition", { flag: "wx" });
-    assert.ok((await recoverTransfers(db, config)).has(source));
-    mock.mock.restore();
-    assert.equal((await recoverTransfers(db, config)).size, 0);
-    assert.equal(await fs.readFile(source, "utf8"), "New edition");
-    assert.equal(await hashFile(target), published);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
-    assert.equal(db.prepare("SELECT optimized FROM runs").get()!.optimized, 1);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM transfers").get()!.n, 0);
+test("interrupted cleanup cannot replay history or remove a new source", async (t) => {
+  const { config, db, book, source, target, run } = await fixture(t, true);
+  await book(source);
+  const unlink = fs.unlink;
+  const mock = t.mock.method(fs, "unlink", async (path: string) => {
+    if (path.endsWith("/original")) throw new Error("Interrupted cleanup");
+    await unlink(path);
   });
-}
+  assert.equal((await run()).optimized, 1);
+  assert.equal(
+    db.prepare("SELECT state FROM transfers").get()!.state,
+    "committed",
+  );
+  const published = await hashFile(target);
+  await fs.writeFile(source, "New edition", { flag: "wx" });
+  assert.ok((await recoverTransfers(db, config)).has(source));
+  mock.mock.restore();
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(await fs.readFile(source, "utf8"), "New edition");
+  assert.equal(await hashFile(target), published);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+  assert.equal(db.prepare("SELECT optimized FROM runs").get()!.optimized, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM transfers").get()!.n, 0);
+});
 
 test("routed recovery leaves a new edition alone after the original was held", async (t) => {
   const { config, db, source, target, book, run } = await fixture(t, true);
   const original = await book(source);
   db.exec(
     "CREATE TRIGGER fail_result BEFORE INSERT ON results " +
-    "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
+      "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
   );
   assert.equal((await run()).status, "interrupted");
   db.exec("DROP TRIGGER fail_result");
   const row = db.prepare("SELECT * FROM transfers").get()!;
-  const held = join(JSON.parse(String(row.payload_json)).holding.path, "original");
+  const held = join(
+    JSON.parse(String(row.payload_json)).holding.path,
+    "original",
+  );
   assert.equal(await hashFile(held), original);
   const arriving = await book(source, "New edition");
   assert.equal((await recoverTransfers(db, config)).size, 0);
@@ -321,12 +384,18 @@ test("a converted file removed after discovery releases only its stale archive r
   const { config, db, source, target, book, run } = await fixture(t, true);
   await book(source);
   assert.equal((await run()).optimized, 1);
-  const first = db.prepare("SELECT id FROM archives WHERE location='converted'").get()!.id!;
+  const first = db
+    .prepare("SELECT id FROM archives WHERE location='converted'")
+    .get()!.id!;
   await book(source, "New edition");
   let removed = false;
   const next = await duringOpen(async (path) => {
-    if (removed || path !== source ||
-        !db.prepare("SELECT 1 FROM runs WHERE status='running' AND found>0").get()) return;
+    if (
+      removed ||
+      path !== source ||
+      !db.prepare("SELECT 1 FROM runs WHERE status='running' AND found>0").get()
+    )
+      return;
     await fs.unlink(target);
     removed = true;
   }, run);
@@ -334,11 +403,21 @@ test("a converted file removed after discovery releases only its stale archive r
   assert.equal(next.status, "succeeded");
   assert.equal(next.optimized, 1);
   assert.equal((await recoverTransfers(db, config)).size, 0);
-  assert.equal(db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status, "missing");
-  assert.equal(db.prepare("SELECT count(*) AS n FROM results WHERE outcome='optimized'").get()!.n, 2);
-  const active = db.prepare(
-    "SELECT id,fingerprint FROM archives WHERE location='converted' AND status='optimized'",
-  ).get()!;
+  assert.equal(
+    db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status,
+    "missing",
+  );
+  assert.equal(
+    db
+      .prepare("SELECT count(*) AS n FROM results WHERE outcome='optimized'")
+      .get()!.n,
+    2,
+  );
+  const active = db
+    .prepare(
+      "SELECT id,fingerprint FROM archives WHERE location='converted' AND status='optimized'",
+    )
+    .get()!;
   assert.notEqual(active.id, first);
   assert.equal(await hashFile(target), active.fingerprint);
 });
@@ -347,7 +426,10 @@ test("recovery keeps an earlier generation reserved by a pending transfer", asyn
   const { config, db, source, target, book, run } = await fixture(t, true);
   const original = await book(source);
   await duringOpen(async (path, handle) => {
-    if (path === target) handle.sync = async () => { throw new Error("Interrupted"); };
+    if (path === target)
+      handle.sync = async () => {
+        throw new Error("Interrupted");
+      };
   }, run);
   db.exec(`
     INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at)
@@ -359,23 +441,66 @@ test("recovery keeps an earlier generation reserved by a pending transfer", asyn
   `);
   assert.ok((await recoverTransfers(db, config)).has(source));
   assert.equal(await hashFile(source), original);
-  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "optimized");
+  assert.equal(
+    db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status,
+    "optimized",
+  );
   assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 0);
   db.exec("DELETE FROM transfers WHERE id='other'");
   assert.equal((await recoverTransfers(db, config)).size, 0);
-  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "missing");
+  assert.equal(
+    db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status,
+    "missing",
+  );
   assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
 });
 
-test("an unsupported hard link fails while the in-place source is still visible", async (t) => {
-  const { source, book, run } = await fixture(t);
-  const original = await book(source);
-  t.mock.method(fs, "link", async () => {
-    throw Object.assign(new Error("Hard links unsupported"), { code: "EOPNOTSUPP" });
+for (const route of ["source", "converted", "quarantine"]) {
+  test("no hard links required for " + route, async (t) => {
+    const { source, target, book, run } = await fixture(
+      t,
+      route === "converted",
+    );
+    if (route === "quarantine") await fs.writeFile(source, invalid);
+    else await book(source);
+    const link = t.mock.method(fs, "link", async () => {
+      throw Object.assign(new Error("Hard links unsupported"), {
+        code: "EOPNOTSUPP",
+      });
+    });
+    const result = await run();
+    assert.equal(link.mock.callCount(), 0);
+    assert.equal(result.optimized, route === "quarantine" ? 0 : 1);
+    assert.equal(result.checked, 1);
+    assert.equal(await exists(route === "source" ? source : target), true);
   });
-  assert.equal((await run()).optimized, 0);
-  assert.equal(await hashFile(source), original);
-});
+  test("preserve both copies during a final upload to " + route, async (t) => {
+    const { source, target, db, root, book, run } = await fixture(
+      t,
+      route === "converted",
+    );
+    const destination = route === "source" ? source : target;
+    if (route === "quarantine") await fs.writeFile(source, invalid);
+    else await book(source);
+    const before = await hashFile(source);
+    const incoming = join(root, "upload.cbz");
+    const after = await book(incoming, "New edition");
+    const unlink = fs.unlink;
+    t.mock.method(fs, "unlink", async (path: string) => {
+      if (path.endsWith("/original")) await fs.rename(incoming, destination);
+      await unlink(path);
+    });
+    const result = await run();
+    assert.equal(result.status, "interrupted");
+    const row = db.prepare("SELECT payload_json FROM transfers").get()!;
+    const held = join(
+      JSON.parse(String(row.payload_json)).holding.path,
+      "original",
+    );
+    assert.equal(await hashFile(destination), after);
+    assert.equal(await hashFile(held), before);
+  });
+}
 
 test("a competing file in the holding directory is never replaced", async (t) => {
   const { db, source, book, run } = await fixture(t);
@@ -394,18 +519,21 @@ test("a competing file in the holding directory is never replaced", async (t) =>
   assert.equal(await hashFile(source), original);
 });
 
-test("a failed history write retains both the original and verified stage until retry", async (t) => {
+test("a failed history write retains both the original and verified output until retry", async (t) => {
   const { config, db, source, book, run } = await fixture(t);
   const original = await book(source);
   db.exec(
     "CREATE TRIGGER fail_result BEFORE INSERT ON results " +
-    "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
+      "BEGIN SELECT RAISE(ABORT,'Interrupted history commit'); END",
   );
   assert.equal((await run()).optimized, 0);
   const row = db.prepare("SELECT * FROM transfers").get()!;
-  const held = join(JSON.parse(String(row.payload_json)).holding.path, "original");
+  const held = join(
+    JSON.parse(String(row.payload_json)).holding.path,
+    "original",
+  );
   assert.equal(await hashFile(held), original);
-  assert.equal(await hashFile(String(row.temporary_path)), row.target_hash);
+  assert.equal(await hashFile(source), row.target_hash);
   db.exec("DROP TRIGGER fail_result");
   assert.equal((await recoverTransfers(db, config)).size, 0);
   assert.equal(await exists(held), false);

@@ -12,6 +12,7 @@ import {
   identity,
   safePath,
   sameIdentity,
+  renameExclusive,
   syncArchivePath,
   syncDirectory,
   syncFile,
@@ -61,7 +62,7 @@ export async function publish(
     staged = false;
   try {
     // The single worker owns the database. An unresolved intent reserves
-    // its target even if publication was interrupted before the link.
+    // its target even if publication was interrupted before the final move.
     if (db.prepare("SELECT 1 FROM transfers WHERE target_path=?").get(target))
       throw new Error("Destination already reserved by another transfer");
     if (source !== target && (await exists(target)))
@@ -70,6 +71,8 @@ export async function publish(
     staged = true;
     await fs.chmod(temporary, (await fs.stat(source)).mode & 0o777);
     await syncFile(temporary);
+    // Persist staging before an interrupted in-place move can hide the source.
+    if (source === target) await syncDirectory(dirname(temporary));
     const targetHash = await hashFile(temporary);
     if (targetHash !== payload.update.fingerprint)
       throw new Error("Staged output did not match the verified candidate");
@@ -114,7 +117,7 @@ interface Journal extends TransferPayload {
   holding?: { path: string; dev: string; ino: string };
 }
 
-// A rename or hard link changes ctime. Check the inode and the original
+// A rename changes ctime. Check the inode and the original
 // contents, then require the full identity to stay stable across the read.
 async function verified(
   path: string,
@@ -188,38 +191,72 @@ async function holdSource(
     );
   }
   const original = (await originalPath(transfer, payload))!;
-  // After an interrupted routed move, the source name may already belong
-  // to another edition. Verify the held copy below without touching that name.
-  // In-place transfers can instead have a staging link in the holding slot.
-  const alreadyHeld = published && (await exists(original));
-  const moving = !alreadyHeld && (await exists(source));
+  // If an upload has claimed the old source name since the interruption,
+  // keep it separate from the already-held edition.
+  const moving = !(await exists(original)) && (await exists(source));
   if (moving) {
     await unchanged(source, payload.sourceIdentity, transfer.source_hash);
-    const occupied = (await fs.readdir(dirname(original))).length > 0;
-    if (published) {
-      if (occupied) throw new Error("Original holding path is occupied");
-      await requireCurrent(transfer.target_path, published);
-    } else {
-      // A private link reserves the slot and tests hard-link support before
-      // moving the only visible copy. It may already exist after a crash.
-      const stage = transfer.temporary_path;
-      if (!occupied) await fs.link(stage, original);
-      await requireCurrent(original, await identity(stage));
-    }
+    if ((await fs.readdir(dirname(original))).length)
+      throw new Error("Original holding path is occupied");
+    if (published) await requireCurrent(transfer.target_path, published);
     await fs.rename(source, original);
   }
   await syncDirectory(dirname(original));
   await syncDirectory(dirname(source));
   try {
-    return await verified(original, payload.sourceIdentity, transfer.source_hash);
+    return await verified(
+      original,
+      payload.sourceIdentity,
+      transfer.source_hash,
+    );
   } catch (error) {
     // A different source won the race. Restore it without replacing a newer
     // name. If that is impossible the journal still owns the displaced copy.
-    if (moving && (await fs.lstat(original)).isFile() && !(await exists(source))) {
-      await fs.link(original, source);
+    if (
+      moving &&
+      (await fs.lstat(original)).isFile() &&
+      !(await exists(source))
+    ) {
+      await renameExclusive(original, source);
       await syncDirectory(dirname(source));
     }
     throw error;
+  }
+}
+
+// If an uploader replaces the destination at the last possible instant, an
+// open descriptor still names the displaced original. Only the conflict path
+// needs another copy. Leave it in the journal's private directory for review.
+async function retireOriginal(
+  original: string,
+  held: Identity,
+  target: string,
+  published: Identity,
+) {
+  const handle = await fs.open(
+    original,
+    constants.O_RDONLY | constants.O_NOFOLLOW,
+  );
+  try {
+    await requireCurrent(original, held);
+    await requireCurrent(target, published);
+    await fs.unlink(original);
+    try {
+      await requireCurrent(target, published);
+    } catch (error) {
+      const saved = await fs.open(original, "wx", 0o600);
+      try {
+        for await (const chunk of handle.createReadStream({ autoClose: false }))
+          await saved.writeFile(chunk);
+        await saved.sync();
+      } finally {
+        await saved.close();
+      }
+      await syncDirectory(dirname(original));
+      throw error;
+    }
+  } finally {
+    await handle.close();
   }
 }
 
@@ -237,10 +274,12 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
     payload.update.size < 0 ||
     !Array.isArray(payload.outcome.pages) ||
     payload.update.location !== transfer.kind ||
-    !db.prepare(
-      "SELECT 1 FROM runs r JOIN archives a ON a.library_id=r.library_id " +
-      "WHERE r.id=? AND a.id=? AND a.path=?",
-    ).get(payload.outcome.runId, transfer.archive_id, payload.outcome.path)
+    !db
+      .prepare(
+        "SELECT 1 FROM runs r JOIN archives a ON a.library_id=r.library_id " +
+          "WHERE r.id=? AND a.id=? AND a.path=?",
+      )
+      .get(payload.outcome.runId, transfer.archive_id, payload.outcome.path)
   )
     throw new Error("Transfer history is incomplete or invalid");
   const {
@@ -256,14 +295,40 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
   if (current?.dev !== staged.dev || current.ino !== staged.ino) {
     if (current && (!inplace || committed))
       throw new Error("Destination already exists; source was preserved");
+    // A move consumes staging. If an external cleanup removes the new file
+    // before commit, restore the verified source and let the next scan retry.
+    if (!current && !committed && !(await exists(stage))) {
+      const saved = await originalPath(transfer, payload);
+      if (saved && (await exists(saved))) {
+        await verified(saved, payload.sourceIdentity, transfer.source_hash);
+        await renameExclusive(saved, source);
+      }
+      await verified(source, payload.sourceIdentity, transfer.source_hash);
+      await syncArchivePath(source, payload.outcome.path);
+      transaction(db, () => {
+        db.prepare(
+          "UPDATE archives SET status='deferred',updated_at=? WHERE id=?",
+        ).run(now(), transfer.archive_id);
+        db.prepare("DELETE FROM transfers WHERE id=?").run(transfer.id);
+        addIssue(
+          db,
+          transfer.archive_id,
+          "publication_interrupted",
+          "Output is no longer available. Source preserved for a fresh scan.",
+        );
+      });
+      if (saved) await fs.rmdir(dirname(saved));
+      return;
+    }
     await verified(stage, staged, transfer.target_hash);
     if (!committed && inplace) {
       held = await holdSource(db, transfer, payload);
     } else if (!committed && !payload.holding) {
       await unchanged(source, payload.sourceIdentity, transfer.source_hash);
     }
-    // link fails with EEXIST if any new file appeared after the move.
-    await fs.link(stage, target);
+    // Staging is adjacent to the destination, including for routed output.
+    // Never overwrite an upload which claimed the name during verification.
+    await renameExclusive(stage, target);
   }
   await syncArchivePath(target, payload.outcome.path);
   const published = await verified(target, staged, transfer.target_hash);
@@ -275,7 +340,11 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
 
   const original = await originalPath(transfer, payload);
   if (original && !held && (!committed || (await exists(original))))
-    held = await verified(original, payload.sourceIdentity, transfer.source_hash);
+    held = await verified(
+      original,
+      payload.sourceIdentity,
+      transfer.source_hash,
+    );
   if (original && held) await requireCurrent(original, held);
   await requireCurrent(target, published);
   if (!committed) {
@@ -295,14 +364,10 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
     await fs.unlink(stage);
   }
   await syncDirectory(dirname(target));
-  // Removing the staging hard link changes ctime on the published inode.
+  // Old journals can contain an additional name for the staged inode.
   const final = await verified(target, staged, transfer.target_hash);
   if (original) {
-    if (held) {
-      await requireCurrent(original, held);
-      await requireCurrent(target, final);
-      await fs.unlink(original);
-    }
+    if (held) await retireOriginal(original, held, target, final);
     await syncDirectory(dirname(original));
     await fs.rmdir(dirname(original));
   }
@@ -322,18 +387,34 @@ function markPublished(db: DatabaseSync, transfer: Transfer, payload: Journal) {
   // after discovery. Preserve the old history and respect pending transfers.
   transaction(db, () => {
     if (transfer.source_path !== transfer.target_path) {
-      const previous = db.prepare(`
+      const previous = db
+        .prepare(
+          `
         SELECT id FROM archives WHERE location=? AND status<>'missing' AND id<>?
         AND (library_id,path)=(SELECT library_id,path FROM archives WHERE id=?)
-      `).get(payload.update.location, transfer.archive_id, transfer.archive_id);
-      if (db.prepare(`
+      `,
+        )
+        .get(payload.update.location, transfer.archive_id, transfer.archive_id);
+      if (
+        db
+          .prepare(
+            `
         SELECT 1 FROM transfers WHERE id<>?
         AND (source_path=? OR target_path=? OR archive_id=?)
-      `).get(transfer.id, transfer.target_path, transfer.target_path, previous?.id ?? null))
+      `,
+          )
+          .get(
+            transfer.id,
+            transfer.target_path,
+            transfer.target_path,
+            previous?.id ?? null,
+          )
+      )
         throw new Error("Destination is reserved by another transfer");
       if (previous)
-        db.prepare("UPDATE archives SET status='missing',updated_at=? WHERE id=?")
-          .run(now(), previous.id!);
+        db.prepare(
+          "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
+        ).run(now(), previous.id!);
     }
     db.prepare("UPDATE transfers SET state='published' WHERE id=?").run(
       transfer.id,
@@ -352,16 +433,21 @@ export async function recoverTransfers(
     try {
       const payload = JSON.parse(transfer.payload_json) as Journal;
       const path = payload.outcome.path;
-      const root = transfer.kind === "source" ? config.source
-        : transfer.kind === "converted" ? config.converted
-        : transfer.kind === "quarantine" ? config.quarantine
-        : undefined;
+      const root =
+        transfer.kind === "source"
+          ? config.source
+          : transfer.kind === "converted"
+            ? config.converted
+            : transfer.kind === "quarantine"
+              ? config.quarantine
+              : undefined;
       const inplace = transfer.source_path === transfer.target_path;
       if (
         !root ||
         (inplace && transfer.kind === "quarantine") ||
         (await safePath(root, path)) !== transfer.target_path ||
-        (!inplace && (await safePath(config.source, path)) !== transfer.source_path) ||
+        (!inplace &&
+          (await safePath(config.source, path)) !== transfer.source_path) ||
         dirname(transfer.temporary_path) !== dirname(transfer.target_path) ||
         basename(transfer.temporary_path) !== ".cbzxl-" + transfer.id + ".tmp"
       )
