@@ -16,6 +16,7 @@ import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
 import { json, now, setting, transaction } from "./database.ts";
 import type { Worker } from "./worker.ts";
+import { getSchedule, saveSchedule } from "./schedule.ts";
 
 class HttpError extends Error {
   status: number;
@@ -184,7 +185,7 @@ export function applicationServer(
       }
       if (!authorized(request, config.token))
         throw new HttpError(401, "API token required");
-      const input = ["POST", "PATCH", "DELETE"].includes(method)
+      const input = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
         ? await body(request)
         : {};
       // Re-read after the final await. A concurrent settings change can finish
@@ -260,6 +261,17 @@ export function applicationServer(
               : null,
           })),
         });
+        return;
+      }
+      if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
+        if (method === "PUT") {
+          const policy = parsePolicy(
+            input.policy,
+            setting<number>(db, "effort", config.effort),
+          );
+          saveSchedule(db, library, input, policy);
+        }
+        send(response, 200, getSchedule(db, library));
         return;
       }
       if (method === "GET" && path === "/api/settings") {

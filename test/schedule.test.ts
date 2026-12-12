@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { parsePolicy } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
 import { activeLibrary, enqueue, nextRun, updateSettings } from "../src/library.ts";
-import { checkSchedule, getSchedule, nextOccurrence, saveSchedule } from "../src/schedule.ts";
+import { checkSchedule, getSchedule, nextOccurrence, saveSchedule, startScheduler } from "../src/schedule.ts";
 
 const started = Date.parse("2026-01-01T10:12:13.000Z");
 const hour = 3_600_000;
@@ -129,4 +129,22 @@ test("a failed cursor update rolls back the scheduled enqueue", (t) => {
   assert.equal(nextRun(db, root), undefined);
   db.exec("DROP TRIGGER stop_write");
   assert.equal(checkSchedule(db, root, started + 2 * hour), true);
+});
+
+test("the scheduler wakes the worker on startup and once per scheduled slot", (t) => {
+  const { db, root, library } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: started + 2 * hour - 15_000 });
+  const wake = t.mock.fn();
+  const timer = startScheduler(db, root, wake);
+  try {
+    assert.equal(wake.mock.callCount(), 1);
+    saveSchedule(db, library, every, policy, started);
+    t.mock.timers.tick(15_000);
+    assert.equal(wake.mock.callCount(), 2);
+    assert.equal(nextRun(db, root)!.scope, "all");
+    t.mock.timers.tick(15_000);
+    assert.equal(wake.mock.callCount(), 2);
+  } finally {
+    clearInterval(timer);
+  }
 });

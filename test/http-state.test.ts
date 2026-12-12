@@ -203,3 +203,47 @@ test("scratch preflight requires a writable directory and leaves no probe", asyn
     await chmod(config.scratch, 0o700);
   }
 });
+
+test("the schedule endpoint validates policies and saves one opt-in schedule per library", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-07-01T23:00:00Z") });
+  const { request, db, wake } = fixture(t, { API_TOKEN: "test-token", ENCODER_EFFORT: "6" });
+  const auth = { authorization: "Bearer test-token" };
+  const get = () => request("GET", "/api/schedule", {}, undefined, auth);
+  const put = (body: object, extra = {}) =>
+    request("PUT", "/api/schedule", body, undefined, { ...auth, ...extra });
+  assert.equal((await request("GET", "/api/schedule")).status, 401);
+  assert.deepEqual((await get()).data, { schedule: null, nextRun: null, error: null });
+  const schedule = {
+    kind: "weekly", enabled: true, days: [0, 5], time: "23:00", timeZone: "Europe/London",
+    scope: "changed", policy: { mode: "lossless" },
+  };
+  assert.equal((await put(schedule, { "x-cbzxl-request": "" })).status, 415);
+  assert.equal((await put(schedule, { origin: "https://other.example" })).status, 403);
+  const saved = await put(schedule);
+  assert.equal(saved.status, 200);
+  const { nextRun } = saved.data as { nextRun: string };
+  assert.equal(nextRun, "2026-07-03T22:00:00.000Z");
+  assert.deepEqual(saved.data, {
+    schedule: { ...schedule, policy: { mode: "lossless", effort: 6, distance: 0 } },
+    nextRun, error: null,
+  });
+  for (const bad of [
+    { kind: "unknown" }, { enabled: "true" }, { scope: "other" },
+    { days: [] }, { days: [1, 1] }, { days: [-1, 7] }, { days: [1.5] }, { days: ["0"] },
+    { time: "25:00" }, { time: "1:15" }, { timeZone: "+02:00" }, { timeZone: "Missing/Zone" },
+    { kind: "interval", hours: 0 }, { kind: "interval", hours: 169 }, { kind: "interval", hours: 1.2 },
+    { policy: { mode: "lossy", distance: 4 } }, { policy: { effort: 11 } },
+  ]) assert.equal((await put({ ...schedule, ...bad })).status, 400, JSON.stringify(bad));
+  assert.deepEqual(await get(), saved);
+  const interval = {
+    kind: "interval", hours: 168, enabled: true, scope: "all",
+    policy: { mode: "lossy", effort: 2, distance: 1 },
+  };
+  assert.equal((await put(interval)).status, 200);
+  assert.deepEqual(((await get()).data as { schedule: unknown }).schedule, interval);
+  assert.deepEqual((await put({ ...interval, enabled: false })).data, {
+    schedule: { ...interval, enabled: false }, nextRun: null, error: null,
+  });
+  assert.equal(wake.mock.callCount(), 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM runs").get()!.n, 0);
+});

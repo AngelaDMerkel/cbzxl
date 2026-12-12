@@ -151,3 +151,19 @@ export function checkSchedule(db: DatabaseSync, root: string, at = Date.now()): 
   });
   return true;
 }
+
+export function startScheduler(db: DatabaseSync, root: string, wake: () => void) {
+  function poll(startup = false) {
+    let enqueued = false;
+    try {
+      enqueued = checkSchedule(db, root);
+    } catch (error) {
+      // A schedule error must not take down the server or block manual work.
+      console.error("Could not check the run schedule", error);
+    }
+    if (startup || enqueued) wake();
+  }
+  // Drain the pre-existing durable queue even without an enabled schedule.
+  poll(true);
+  return setInterval(poll, 15_000).unref();
+}
