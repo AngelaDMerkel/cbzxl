@@ -13,12 +13,15 @@ function indexLegacySignatures(db: DatabaseSync): void {
     CREATE TEMP TABLE legacy_signatures AS
       WITH history AS (
         SELECT id, library_id, size,
+          CAST(coalesce(json_extract(legacy_json, '$.current_size'),
+                        json_extract(legacy_json, '$.final_size')) AS INTEGER) AS imported_size,
           lower(coalesce(json_extract(legacy_json, '$.content_fingerprint'),
                          json_extract(legacy_json, '$.fingerprint'))) AS digest
         FROM archives
         WHERE legacy_json <> '{}' AND lossy_state IN ('lossy', 'unknown')
       )
-      SELECT id, library_id, size,
+      SELECT id, library_id, coalesce(imported_size, size) AS size,
+        imported_size IS NOT NULL AS recorded_size,
         CASE WHEN length(digest) IN (40, 64) AND digest NOT GLOB '*[^0-9a-f]*'
           THEN CASE length(digest) WHEN 40 THEN 'blake2b-160:' ELSE 'blake3:' END || digest
         END AS signature
@@ -111,11 +114,14 @@ export async function legacyProtection(
 
   // An old book can move before its first scan. Without a usable signature,
   // an equal byte count is ambiguous, never proof of a lossy conversion.
-  // Consult the live SHA because discovery may have just identified the book.
+  // A SHA learned by scanning the old path can identify a replacement of
+  // exactly the same size. It cannot resolve the original import. Preserve
+  // the recorded byte count across scans, including after a lossless rewrite.
+  // For records without an imported size, use only unresolved live evidence.
   const unresolved = db.prepare(`
     SELECT 1 FROM legacy_signatures s JOIN archives a ON a.id=s.id
     WHERE s.library_id=? AND s.size=? AND s.signature IS NULL
-      AND (a.fingerprint IS NULL OR length(a.fingerprint)<>64
+      AND (s.recorded_size OR a.fingerprint IS NULL OR length(a.fingerprint)<>64
            OR lower(a.fingerprint) GLOB '*[^0-9a-f]*')
     LIMIT 1
   `).get(library, size);

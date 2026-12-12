@@ -157,7 +157,10 @@ test("size alone only protects unresolved imports in the same library", async (t
     ) VALUES(?,?,?,?,?,?,?,'2026-01-01','2026-01-01')
   `);
   const missing = JSON.stringify({ content_fingerprint: null });
-  const valid = JSON.stringify({ fingerprint: "0".repeat(64) });
+  const valid = JSON.stringify({
+    current_size: book.length,
+    fingerprint: "0".repeat(64),
+  });
   insert.run("native", "lib", "native.cbz", book.length, "unknown", "{}", null);
   insert.run("fresh", "lib", "fresh.cbz", book.length, "unprocessed", missing, null);
   insert.run("safe", "lib", "safe.cbz", book.length, "lossless", missing, null);
@@ -173,3 +176,75 @@ test("size alone only protects unresolved imports in the same library", async (t
   db.prepare("UPDATE archives SET fingerprint=? WHERE id='sha'").run("b".repeat(64));
   assert.equal(await check(), undefined);
 });
+
+for (const restart of [false, true]) {
+  const timing = restart ? "after restarting" : "in the same scan";
+  test(`a same-size replacement cannot clear unresolved legacy protection ${timing}`, async (t) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-legacy-replaced-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const books = join(root, "books");
+    await fs.mkdir(books);
+    const config = await prepareDirectories(configFromEnv({
+      SOURCE_DIR: books,
+      SCRATCH_DIR: join(root, "scratch"),
+      DB_PATH: join(root, "cbzxl.db"),
+      ARCHIVE_STABLE_SECONDS: "0",
+    }));
+    const source = join(root, "old.db");
+    const legacy = new DatabaseSync(source);
+    try {
+      legacy.exec(await fs.readFile(
+        new URL("./fixtures/python-v3.sql", import.meta.url), "utf8",
+      ));
+      legacy.prepare(`
+        UPDATE archives SET path='a-original.cbz',lossy_pages=1,lossless_pages=0,
+          original_size=?,final_size=?,content_fingerprint=NULL,conversion_mode='Lossy'
+      `).run(book.length + 100, book.length);
+      legacy.exec(`
+        UPDATE archive_results SET path='a-original.cbz',lossy_pages=1,lossless_pages=0,conversion_mode='Lossy';
+        UPDATE page_decisions SET path='a-original.cbz',mode='Lossy',distance=0.5;
+      `);
+    } finally {
+      legacy.close();
+    }
+    await migrate({ source, sourceRoot: books, target: config.database });
+
+    // Change the page name in both ZIP headers, preserving the archive size.
+    const replacement = Buffer.from(
+      book.toString("latin1").replaceAll("2.bmp", "3.bmp"), "latin1",
+    );
+    assert.notDeepEqual(replacement, book);
+    assert.equal(replacement.length, book.length);
+    await fs.writeFile(join(books, "a-original.cbz"), replacement);
+    const tools = await findTools(config);
+    async function scan() {
+      const db = openDatabase(config.database);
+      const worker = new Worker(db, config, tools);
+      try {
+        await worker.initialize();
+        const library = activeLibrary(db, config.source);
+        const run = enqueue(db, library, parsePolicy({ mode: "lossy" }, 1), "all");
+        worker.wake();
+        await worker.idle();
+        return db.prepare(`
+          SELECT r.path, r.outcome, a.lossy_state, a.fingerprint
+          FROM results r JOIN archives a ON a.id=r.archive_id
+          WHERE run_id=? ORDER BY r.path
+        `).all(run);
+      } finally {
+        await worker.close();
+        db.close();
+      }
+    }
+    if (restart) assert.equal((await scan()).length, 1);
+    const renamed = join(books, "z-renamed.cbz");
+    await fs.writeFile(renamed, book);
+    const rows = await scan();
+    assert.equal(rows.length, 2);
+    assert.notEqual(rows[0]!.fingerprint, rows[1]!.fingerprint);
+    assert.equal(rows[1]!.path, "z-renamed.cbz");
+    assert.equal(rows[1]!.outcome, "blocked");
+    assert.equal(rows[1]!.lossy_state, "unknown");
+    assert.deepEqual(await fs.readFile(renamed), book);
+  });
+}
