@@ -221,6 +221,79 @@
       </main>
       <p id="notice" class="notice" role="alert" hidden></p>
     </div>
+    <template id="issue-list-template">
+      <section class="issue-list" aria-label="Review queue">
+        <p class="caption"><span id="issue-library"></span> · All runs</p>
+        <div id="issue-browse">
+          <div class="issue-toolbar">
+            <div class="issue-status" role="group" aria-label="Review status">
+              <button id="issues-open">Needs review <span></span></button>
+              <button id="issues-reviewed">Reviewed <span></span></button>
+            </div>
+            <select id="issue-kind" aria-label="Filter by failure type"></select>
+          </div>
+          <div class="issue-picker">
+            <label><input id="issue-all" type="checkbox"><span id="issue-count"></span></label>
+            <span id="issue-eligible"></span>
+          </div>
+          <div id="issue-rows"></div>
+          <div class="issue-pages">
+            <span id="issue-range"></span>
+            <div>
+              <button id="issue-prev" aria-label="Previous page">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5"/></svg>
+              </button>
+              <button id="issue-next" aria-label="Next page">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="batch-actions">
+          <div class="batch-selection">
+            <strong id="batch-selected" role="status"></strong>
+            <button class="quiet" id="batch-toggle"></button>
+          </div>
+          <div class="batch-buttons">
+            <button id="batch-review">Mark reviewed</button>
+            <button id="batch-retry" class="primary">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 4v5h-5M17 9a7 7 0 1 0-.6 4"/></svg>
+              <span></span>
+            </button>
+          </div>
+        </div>
+        <form id="batch-confirm" aria-labelledby="batch-title" hidden>
+          <h3 id="batch-title"></h3>
+          <p id="batch-description"></p>
+          <label class="field">Shared review note
+            <textarea name="batchNote" required rows="2" maxlength="4000"></textarea>
+          </label>
+          <div class="batch-buttons">
+            <button id="batch-cancel" type="button">Cancel</button>
+            <button id="batch-apply" class="primary"></button>
+          </div>
+        </form>
+        <div id="batch-result" role="status" hidden></div>
+      </section>
+    </template>
+    <template id="issue-row-template">
+      <article class="issue-row">
+        <div class="issue-line">
+          <label><input type="checkbox"></label>
+          <button class="issue-expand" aria-expanded="false">
+            <span class="issue-file"><strong></strong><span></span></span>
+            <span class="issue-tag"></span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+          </button>
+        </div>
+        <div class="issue-detail" hidden>
+          <p class="issue-message"></p>
+          <p class="meta"></p>
+          <p class="issue-note" hidden></p>
+          <button class="quiet">Review item</button>
+        </div>
+      </article>
+    </template>
     <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="dialog-header">
         <h2 id="dialog-title"></h2>

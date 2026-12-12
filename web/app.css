@@ -741,15 +741,253 @@ dialog::backdrop {
   color: var(--muted);
   padding: 35px 10px;
 }
-.dialog-nav {
+/* Batch review is scoped to its own dialog content. */
+dialog:has(.issue-list) {
+  width: 692px;
+  padding: 24px;
+  max-width: calc(100vw - 28px);
+  max-height: min(92vh, calc(100vh - 24px));
+  scroll-padding-bottom: 88px;
+}
+.issue-list {
+  --can-retry: light-dark(#0a7966, #72d3bd);
+  --unavailable: light-dark(#99560e, #ffc685);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.issue-list .caption {
+  overflow-wrap: anywhere;
+  margin-top: 3px;
+}
+.issue-list svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.issue-toolbar, .issue-picker, .issue-pages, .batch-buttons, #batch-actions {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.issue-toolbar {
+  margin: 20px 0 14px;
+}
+.issue-list button, .issue-list select {
+  font-size: 13px;
+  font-weight: 500;
+  border-radius: 8px;
+}
+.issue-status {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--track);
+}
+.issue-status button {
+  color: var(--muted);
+  padding: 7px 11px;
+}
+.issue-status button[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 1px 4px #263a5520;
+}
+.issue-status span {
+  margin-left: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#issue-kind {
+  max-width: 100%;
+  min-width: 180px;
+  text-overflow: ellipsis;
+}
+.issue-picker, .issue-pages {
+  font-size: 13px;
+  color: var(--muted);
+}
+.issue-picker {
+  padding: 6px 10px 10px;
+}
+.issue-list label:not(.field) {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  cursor: pointer;
+  color: var(--ink);
+  font-weight: 550;
+}
+.issue-list input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+.issue-row {
+  border-top: 1px solid var(--field);
+  padding: 0 10px;
+}
+.issue-row:last-child {
+  border-bottom: 1px solid var(--field);
+}
+.issue-row:has(input:checked) {
+  background: color-mix(in srgb, var(--blue) 6%, var(--paper));
+}
+.issue-line, .issue-expand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.issue-line label {
+  align-self: stretch;
+}
+.issue-expand {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  padding: 12px 0;
+}
+.issue-expand:hover strong {
+  color: var(--blue);
+}
+.issue-expand svg {
+  color: var(--muted);
+}
+.issue-expand[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.issue-file {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.issue-file strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.issue-file span, .issue-tag, #batch-description {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.issue-tag {
+  font-size: 12px;
+  font-weight: 500;
+}
+.issue-tag.can-retry { color: var(--can-retry); }
+.issue-tag.quarantined { color: var(--unavailable); }
+.issue-detail {
+  margin: 0 6px 10px 28px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.issue-message, .issue-note {
+  margin-bottom: 5px;
+  white-space: pre-wrap;
+}
+.issue-note { margin-top: 8px; }
+.issue-list .quiet {
+  color: var(--blue);
+  min-height: 0;
+}
+.issue-pages {
+  padding: 10px 0 14px;
+}
+.issue-pages div, .batch-buttons {
+  display: flex;
+  gap: 8px;
+}
+.issue-pages button, .batch-buttons button {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 20px;
+  gap: 7px;
+  border: 1px solid var(--field);
+  padding: 6px 8px;
+}
+.issue-pages button:hover:enabled, .batch-buttons button:not(.primary):hover:enabled {
+  background: var(--track);
+}
+#batch-actions, #batch-confirm {
+  border-top: 1px solid var(--field);
+  padding-top: 16px;
+}
+#batch-actions {
+  position: sticky;
+  bottom: -24px;
+  background: var(--paper);
+  padding-bottom: 24px;
+  margin-bottom: -24px;
+}
+dialog:has(#batch-confirm:not([hidden])), dialog:has(#batch-result:not([hidden])) {
+  scroll-padding-bottom: 0;
+}
+.batch-selection {
+  display: grid;
+  font-size: 13px;
+  gap: 3px;
+}
+#batch-toggle {
+  padding: 0;
+  text-align: left;
+  font-size: 12px;
+}
+.batch-buttons button {
+  padding: 8px 13px;
+}
+.batch-buttons .primary {
+  border-color: var(--blue);
+}
+#batch-confirm h3 {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+#batch-confirm .field, #batch-confirm .batch-buttons, #batch-result {
   margin-top: 13px;
 }
-.dialog-nav select {
+#batch-confirm textarea {
+  min-height: 64px;
+}
+#batch-result {
+  padding: 10px 13px;
+  background: var(--track);
   font-size: 13px;
+  border-radius: 8px;
+}
+@media (max-width: 610px) {
+  dialog:has(.issue-list) { padding: 16px 14px; scroll-padding-bottom: 138px; }
+  #batch-actions { bottom: -16px; padding-bottom: 16px; margin-bottom: -16px; }
+  .issue-status, #issue-kind, .batch-buttons { width: 100%; }
+  .issue-status button { flex: 1; padding: 8px 3px; font-size: 12px; }
+  .issue-row { padding-inline: 5px; }
+  .issue-picker { padding-inline: 5px; gap: 5px; font-size: 12px; }
+  .issue-expand {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 5px;
+  }
+  .issue-expand svg { grid-column: 2; grid-row: 1/3; }
+  .issue-file strong { font-size: 13px; }
+  .batch-selection { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+  .batch-buttons button { flex: 1; padding: 10px 6px; }
+}
+@media (pointer: coarse) {
+  .issue-list button, .issue-list label:not(.field), #issue-kind { min-height: 44px; }
+  .issue-line label { padding-inline: 12px; margin-inline: -12px; }
+  .issue-list select, #batch-confirm textarea { font-size: 16px; }
 }
 .detail-title {
   font-size: 17px;

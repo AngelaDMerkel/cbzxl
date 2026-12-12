@@ -5,15 +5,17 @@ import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { chromium } from "playwright";
+import { test, type TestContext } from "node:test";
+import { chromium, type Browser } from "playwright";
+import { writeArchive } from "../src/archive.ts";
 import { configFromEnv, prepareDirectories } from "../src/config.ts";
 import { now, openDatabase } from "../src/database.ts";
+import { hashFile } from "../src/files.ts";
 import { applicationServer } from "../src/http.ts";
 import { activeLibrary, addIssue } from "../src/library.ts";
 import { Worker } from "../src/worker.ts";
 
-test("authenticated browser shows accurate history, navigable trends and valid run options", async (t) => {
+async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "cbzxl-browser-"));
   const source = join(dir, "source");
   await mkdir(source);
@@ -37,6 +39,26 @@ test("authenticated browser shows accurate history, navigable trends and valid r
     await rm(dir, { recursive: true, force: true });
   });
   await worker.initialize();
+  async function connect(browser: Browser) {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const page = await browser.newPage();
+    page.setDefaultTimeout(15000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("http://127.0.0.1:" + (server.address() as AddressInfo).port);
+    await page.getByLabel("API token").fill(config.token!);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await page.locator("#dialog").waitFor({ state: "hidden" });
+    return { page, errors };
+  }
+  return { db, config, library, worker, connect };
+}
+
+test("authenticated browser shows accurate history, navigable trends and valid run options", async (t) => {
+  const { db, config, library, connect } = await fixture(t);
   db.prepare(`
     INSERT INTO archives(id,library_id,path,location,status,lossy_state,created_at,updated_at)
       VALUES('book',?,'Book.cbz','source','optimized','lossless',?,?)
@@ -54,20 +76,9 @@ test("authenticated browser shows accurate history, navigable trends and valid r
   today.setUTCHours(12, 0, 0, 0);
   for (let i = 89; i >= 1; i--)
     snapshot.run(library.id, new Date(today.getTime() - i * 86400000).toISOString());
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
   try {
-    const page = await browser.newPage();
-    page.setDefaultTimeout(15000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto("http://127.0.0.1:" + (server.address() as AddressInfo).port);
-    await page.getByLabel("API token").fill(config.token!);
-    await page.getByRole("button", { name: "Connect" }).click();
-    await page.locator("#dialog").waitFor({ state: "hidden" });
+    const { page, errors } = await connect(browser);
 
     const plot = page.locator('#size-chart [role="slider"]');
     await plot.waitFor();
@@ -89,11 +100,15 @@ test("authenticated browser shows accurate history, navigable trends and valid r
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
     await page.locator("#attention-button").click();
-    await page.getByRole("button", { name: "Book.cbz" }).click();
+    const openBook = async () => {
+      await page.getByRole("button", { name: "Book.cbz", exact: true }).click();
+      await page.getByRole("button", { name: "Review item", exact: true }).click();
+    };
+    await openBook();
     await page.getByLabel("Review note").fill("Verified output and history");
     await page.getByRole("button", { name: "Mark reviewed" }).click();
-    await page.getByLabel("Review filter").selectOption("all");
-    await page.getByRole("button", { name: "Book.cbz" }).click();
+    await page.locator("#issues-reviewed").click();
+    await openBook();
     await page.getByText("Verified output and history", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Conversion history" }).click();
     await page.getByText(/Last accepted replacement/).waitFor();
@@ -199,6 +214,111 @@ test("authenticated browser shows accurate history, navigable trends and valid r
     assert.equal(await schedule.locator("[name=hours]").inputValue(), "12");
     await page.getByRole("button", { name: "Overview", exact: true }).click();
     await page.locator("#overview").waitFor();
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("batch review, reopening and lossless retries respect selection across pages", async (t) => {
+  const { db, config, library, worker, connect } = await fixture(t);
+  config.stableSeconds = 0;
+  const file = join(config.source, "2.cbz");
+  await writeArchive(file, [], "");
+  const fingerprint = await hashFile(file);
+  // Seven matching issues span two pages. The eighth has another cause.
+  for (let id = 1; id <= 8; id++) {
+    db.prepare(`
+      INSERT INTO archives(id,library_id,path,status,fingerprint,created_at,updated_at)
+      VALUES(?,?,?,?,?,'','')
+    `).run(String(id), library.id, id + ".cbz", id === 7 ? "optimized" : "failed",
+      id === 2 ? fingerprint : "a".repeat(64));
+    db.prepare(`
+      INSERT INTO issues(id,archive_id,kind,message,created_at,updated_at)
+      VALUES(?,?,?,'Review the source archive',?,?)
+    `).run(id, String(id), id === 8 ? "resource_limit" : "processing_failed", now(), now());
+  }
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    await page.setViewportSize({ width: 375, height: 812 });
+    const box = (id: number) => page.locator('input[data-issue-id="' + id + '"]');
+    const review = page.locator("#batch-review");
+    const retry = page.locator("#batch-retry");
+    const note = page.locator("[name=batchNote]");
+    const apply = async (status: number) => {
+      const sent = page.waitForResponse((r) =>
+        r.request().method() === "POST" && r.url().endsWith("/api/issues/batch"),
+      );
+      await page.locator("#batch-apply").click();
+      const response = await sent;
+      assert.equal(response.status(), status);
+      await page.locator("#batch-apply").waitFor({ state: "hidden" });
+      return response;
+    };
+    await page.locator("#attention-button").click();
+    await page.locator("#issue-kind").selectOption("processing_failed");
+    await box(3).waitFor();
+    assert.equal(await page.locator("input[data-issue-id]").count(), 5);
+    await page.locator("#issue-all").check();
+    await page.getByLabel("Next page", { exact: true }).click();
+    assert.ok(await box(1).isChecked());
+    await box(2).uncheck();
+    await page.getByLabel("Previous page", { exact: true }).click();
+    assert.ok(await box(7).isChecked());
+    assert.ok(await page.locator("#dialog").evaluate((d) => d.scrollWidth <= d.clientWidth));
+    await review.click();
+    await page.locator("#batch-cancel").click();
+    assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()?.n, 0);
+    await review.click();
+    assert.ok(await note.evaluate((field: HTMLTextAreaElement) => field.required));
+    await note.fill("Original files checked");
+    const reviewed = await apply(200);
+    assert.equal(reviewed.request().postDataJSON().all, true);
+    assert.deepEqual(reviewed.request().postDataJSON().excludeIds, [2]);
+    assert.equal((await reviewed.json()).updated, 6);
+    assert.deepEqual(db.prepare("SELECT id FROM issues WHERE state='needs_review' ORDER BY id")
+      .all().map((row) => row.id), [2, 8]);
+
+    // Explicit checks on separate pages must also survive navigation.
+    await page.locator("#issues-reviewed").click();
+    await box(7).check();
+    await page.getByLabel("Next page", { exact: true }).click();
+    await box(1).check();
+    await review.click();
+    await note.fill("Verify again");
+    const reopened = await apply(200);
+    assert.equal((await reopened.json()).updated, 2);
+    for (const id of [1, 7])
+      assert.deepEqual(db.prepare("SELECT state,note FROM review_events WHERE issue_id=? ORDER BY id")
+        .all(id).map((row) => [row.state, row.note]),
+        [["reviewed", "Original files checked"], ["needs_review", "Verify again"]]);
+
+    // Simulate another reviewer editing an issue after the confirmation opens.
+    await page.locator("#issues-open").click();
+    await box(2).check();
+    await review.click();
+    await note.fill("Stale decision");
+    db.exec("UPDATE issues SET message='New diagnostic' WHERE id=2");
+    await apply(409);
+    await page.getByText(/The issue selection changed/).waitFor();
+    assert.equal(await box(2).isChecked(), false);
+    assert.equal(db.prepare("SELECT count(*) n FROM review_events WHERE issue_id=2").get()?.n, 0);
+
+    // An already optimized archive cannot be retried, even in a mixed selection.
+    await box(7).check();
+    assert.ok(await retry.isDisabled());
+    await box(2).check();
+    await retry.click();
+    const queued = await (await apply(202)).json();
+    assert.equal(queued.queued, 1);
+    await worker.idle();
+    const run = db.prepare("SELECT * FROM runs WHERE id=?").get(queued.id)!;
+    assert.equal(run.scope, "retry");
+    assert.equal(JSON.parse(String(run.policy_json)).mode, "lossless");
+    assert.equal(run.status, "succeeded");
+    assert.deepEqual(db.prepare("SELECT archive_id FROM results WHERE run_id=?")
+      .all(queued.id).map((row) => row.archive_id), ["2"]);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

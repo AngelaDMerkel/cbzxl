@@ -1,3 +1,4 @@
+import { bindIssues, type Issue } from "./issues.ts";
 import { bindSettings } from "./settings.ts";
 import { chart } from "./charts.ts";
 import type { Point, Series } from "./charts.ts";
@@ -38,21 +39,6 @@ interface Overview {
     startedAt: number;
   } | null;
   error: string | null;
-}
-interface Issue {
-  id: number;
-  archive_id: string | null;
-  path: string | null;
-  kind: string;
-  message: string;
-  state: string;
-  note: string | null;
-  location: string | null;
-  offline: boolean;
-  status: string | null;
-  lossy_state: string | null;
-  created_at: string;
-  details_json: string;
 }
 interface ReviewEvent {
   state: string;
@@ -148,9 +134,6 @@ let token = "",
   online = false,
   chartKey = "",
   busy = false;
-let issueState = "needs_review",
-  issueOffset = 0;
-
 function notice(message: string, modal = dialog.open) {
   const element = $(modal ? "dialog-notice" : "notice");
   element.textContent = message;
@@ -175,7 +158,7 @@ async function api<T>(
   const data = await response.json();
   if (!response.ok) {
     if (response.status === 401) showLogin();
-    throw new Error(data.error ?? "Request failed");
+    throw Object.assign(new Error(data.error ?? "Request failed"), { status: response.status });
   }
   return data as T;
 }
@@ -191,9 +174,11 @@ async function action(fn: () => Promise<void>) {
     busy = false;
   }
 }
-function showDialog(title: string, html: string) {
+function showDialog(title: string, content: string | HTMLElement) {
   $("dialog-title").textContent = title;
-  dialogContent.innerHTML = html;
+  if (typeof content === "string") dialogContent.innerHTML = content;
+  else dialogContent.replaceChildren(content);
+  dialog.scrollTop = 0;
   $("dialog-notice").hidden = true;
   if (!dialog.open) dialog.showModal();
   $("close-dialog").focus();
@@ -385,53 +370,6 @@ async function poll() {
     notice(error instanceof Error ? error.message : String(error), false);
   }
   setTimeout(() => void poll(), overview?.current ? 1500 : 5000);
-}
-async function issues() {
-  const { items } = await api<{ items: Issue[] }>(
-    "issues?state=" + issueState + "&offset=" + issueOffset,
-  );
-  showDialog(
-    "Needs attention",
-    '<p class="caption">Review items are retained across runs. Viewing them changes nothing.</p><div class="dialog-nav"><select id="issue-filter" aria-label="Review filter"><option value="needs_review"' +
-      (issueState === "needs_review" ? " selected" : "") +
-      '>Needs review</option><option value="all"' +
-      (issueState === "all" ? " selected" : "") +
-      ">All review history</option></select></div>" +
-      (items.length
-        ? '<table class="table"><colgroup><col width="29%"><col width="46%"><col width="25%"></colgroup><thead><tr><th>Archive</th><th>What happened</th><th>Last known status</th></tr></thead><tbody>' +
-          items
-            .map(
-              (item) =>
-                '<tr><td><button class="archive-name" data-issue="' +
-                item.id +
-                '">' +
-                escape(item.path ?? "Imported history") +
-                '</button><p class="meta">' +
-                escape(date(item.created_at)) +
-                "</p></td><td>" +
-                escape(label(item.kind)) +
-                '<p class="meta">' +
-                escape(item.message) +
-                "</p>" +
-                (item.state !== "needs_review"
-                  ? '<p class="meta">Reviewed</p>'
-                  : "") +
-                '</td><td><span class="protection">' +
-                escape(archiveSummary(item)) +
-                "</span></td></tr>",
-            )
-            .join("") +
-          "</tbody></table>"
-        : '<p class="empty">No items in this view.</p>') +
-      pagination("issues", issueOffset, items.length),
-  );
-  for (const button of dialogContent.querySelectorAll<HTMLButtonElement>(
-    "[data-issue]",
-  ))
-    button.addEventListener(
-      "click",
-      () => void action(() => review(button.dataset.issue!)),
-    );
 }
 function pagination(name: string, offset: number, length: number) {
   return (
@@ -654,15 +592,6 @@ $("run-button").addEventListener(
       await refresh();
     }),
 );
-$("attention-button").addEventListener(
-  "click",
-  () =>
-    void action(async () => {
-      issueOffset = 0;
-      issueState = "needs_review";
-      await issues();
-    }),
-);
 $("previous").addEventListener("click", () => void action(() => runs()));
 $("range").addEventListener("change", () => void action(() => trends()));
 $("close-dialog").addEventListener("click", () => dialog.close());
@@ -676,14 +605,6 @@ dialog.addEventListener("click", (event) => {
       event.clientY > box.bottom
     )
       dialog.close();
-  }
-});
-document.addEventListener("change", (event) => {
-  const target = event.target as HTMLSelectElement;
-  if (target.id === "issue-filter") {
-    issueState = target.value;
-    issueOffset = 0;
-    void action(() => issues());
   }
 });
 document.addEventListener("click", (event) => {
@@ -708,10 +629,7 @@ document.addEventListener("click", (event) => {
   if (data.page)
     void action(async () => {
       const offset = Number(data.offset);
-      if (data.page === "issues") {
-        issueOffset = offset;
-        await issues();
-      } else if (data.page === "runs") await runs(offset);
+      if (data.page === "runs") await runs(offset);
       else if (data.page!.startsWith("review:"))
         await review(data.page!.slice(7), offset);
       else if (data.page!.startsWith("run:"))
@@ -740,5 +658,10 @@ document.addEventListener("submit", (event) => {
     }
   });
 });
+const issues = bindIssues({
+  api, action, refresh, showDialog, review, summary: archiveSummary, date,
+  library: () => overview?.library,
+});
+$("attention-button").onclick = () => void action(() => issues(true));
 const refreshSettings = bindSettings({ api, action, refresh });
 void poll();
