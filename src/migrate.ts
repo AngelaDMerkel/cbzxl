@@ -13,6 +13,7 @@ import {
   verifyDatabase,
 } from "./database.ts";
 import type { Row } from "./database.ts";
+import { contains } from "./config.ts";
 import {
   atomicJson,
   canonicalDestination,
@@ -593,6 +594,23 @@ function importRecords(
   );
 }
 
+// A link may be visible after a crash even if the directory entry was never
+// synced. Persist every ancestor that could have been created for the target,
+// up to the already-existing source ancestor or the target filesystem root.
+async function syncPublication(source: string, destination: string) {
+  await syncFile(destination);
+  const sourceDirectory = await fs.realpath(dirname(source));
+  let directory = dirname(destination);
+  const device = (await fs.stat(directory)).dev;
+  while (true) {
+    await syncDirectory(directory);
+    const parent = dirname(directory);
+    if (contains(directory, sourceDirectory) || parent === directory) return;
+    if ((await fs.stat(parent)).dev !== device) return;
+    directory = parent;
+  }
+}
+
 async function companions(source: string): Promise<Map<string, Identity>> {
   const result = new Map<string, Identity>();
   for (const path of [source, source + "-wal", source + "-shm"])
@@ -863,17 +881,18 @@ export async function migrate(
         await atomicJson(reportPath, report);
         destinationIdentity = await identity(staging);
         await fs.link(staging, targetPath);
-        await syncDirectory(dirname(targetPath));
-        report.status = "published";
-        await atomicJson(reportPath, report);
       }
       if (options.dryRun) {
         return { ...report, status: "dry_run", sourceRemoved: false };
       }
+      await syncPublication(sourcePath, targetPath);
       // A separate cleanup request can follow a completed retaining import.
       // Restore the durable checkpoint before unlinking so a crash between
       // removal and the final receipt can still be recovered.
-      if (options.removeSource && report.status === "completed") {
+      if (
+        report.status === "prepared" ||
+        (options.removeSource && report.status === "completed")
+      ) {
         report.status = "published";
         report.sourceRemoved = false;
         delete report.finishedAt;

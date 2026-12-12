@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import type { PathLike } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
@@ -669,6 +670,64 @@ test("Python page links fall back to normalized run paths without archive IDs", 
       target.close();
     }
   } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a visible target after an interrupted link requires durable file and ancestor sync before cleanup", async (t) => {
+  const f = await fixture();
+  f.target = join(f.dir, "new", "nested", "target.db");
+  legacy(f.source);
+  const before = await hashFile(f.source);
+  const link = fs.link;
+  const failure = t.mock.method(
+    fs,
+    "link",
+    async (from: PathLike, to: PathLike) => {
+      await link(from, to);
+      throw new Error("interrupted immediately after link");
+    },
+  );
+  const open = fs.open;
+  try {
+    const options = { ...f, removeSource: true };
+    await assert.rejects(
+      migrate(options),
+      /interrupted immediately after link/,
+    );
+    failure.mock.restore();
+    const target = await fs.realpath(f.target);
+    const directory = dirname(target);
+    const parent = dirname(directory);
+    for (const required of [target, directory, parent, dirname(parent)]) {
+      let failed = false;
+      fs.open = async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === required && !failed) {
+          handle.sync = async () => {
+            failed = true;
+            throw new Error("destination sync failed");
+          };
+        }
+        return handle;
+      };
+      syncBuiltinESMExports();
+      await assert.rejects(migrate(options), /destination sync failed/);
+      assert.equal(failed, true, required);
+      assert.equal(await hashFile(f.source), before);
+      const report = JSON.parse(
+        await fs.readFile(target + ".migration.json", "utf8"),
+      );
+      assert.equal(report.status, "prepared");
+    }
+    fs.open = open;
+    syncBuiltinESMExports();
+    assert.equal((await migrate(options)).sourceRemoved, true);
+    await assert.rejects(fs.stat(f.source), { code: "ENOENT" });
+  } finally {
+    failure.mock.restore();
+    fs.open = open;
+    syncBuiltinESMExports();
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
