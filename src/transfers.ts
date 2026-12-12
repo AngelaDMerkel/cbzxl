@@ -61,6 +61,10 @@ export async function publish(
   let recorded = false,
     staged = false;
   try {
+    // The single worker owns the database. An unresolved intent reserves
+    // its target even if publication was interrupted before the link.
+    if (db.prepare("SELECT 1 FROM transfers WHERE target_path=?").get(target))
+      throw new Error("Destination already reserved by another transfer");
     if (source !== target && (await exists(target)))
       throw new Error("Destination already exists; source was preserved");
     await fs.copyFile(candidate, temporary, constants.COPYFILE_EXCL);
@@ -149,9 +153,21 @@ async function finish(db: DatabaseSync, transfer: Transfer): Promise<void> {
     publishedIdentity.size !== payload.update.size
   )
     throw new Error("Destination is not the file published by this transfer");
-  db.prepare("UPDATE transfers SET state='published' WHERE id=?").run(
-    transfer.id,
-  );
+  // Only a verified target proves an older quarantine record is stale.
+  // Keep that generation and its issues, but release the active path before
+  // removing the source. Older interrupted transfers also pass through here.
+  transaction(db, () => {
+    if (payload.update.location === "quarantine") {
+      db.prepare(
+        "UPDATE archives SET status='missing',updated_at=? " +
+        "WHERE location='quarantine' AND status<>'missing' AND id<>? " +
+        "AND (library_id,path)=(SELECT library_id,path FROM archives WHERE id=?)",
+      ).run(now(), transfer.archive_id, transfer.archive_id);
+    }
+    db.prepare("UPDATE transfers SET state='published' WHERE id=?").run(
+      transfer.id,
+    );
+  });
   if (!inplace && (await exists(transfer.source_path))) {
     await unchanged(
       transfer.source_path,

@@ -107,3 +107,45 @@ for (const part of ["file", "directory", "parent"]) {
     assert.equal(await fs.readFile(target, "utf8"), invalid);
   });
 }
+
+test("returning an inspected book to source permits a second quarantine without losing reviews", async (t) => {
+  const { config, db, source, target, run } = await fixture(t);
+  await fs.writeFile(source, invalid);
+  assert.equal((await run()).status, "partial");
+  const first = db.prepare("SELECT id FROM archives").get()!.id!;
+  await fs.rename(target, source);
+  const second = await run();
+  assert.equal(second.status, "partial");
+  assert.equal(second.checked, 1);
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM transfers").get()!.n, 0);
+  assert.equal(
+    db.prepare("SELECT count(*) AS n FROM results WHERE outcome='quarantined'").get()!.n,
+    2,
+  );
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id=?").get(first)!.status, "missing");
+  assert.ok(db.prepare("SELECT 1 FROM issues WHERE archive_id=?").get(first));
+  assert.equal(await fs.readFile(target, "utf8"), invalid);
+});
+
+test("recovery resolves prior quarantine collisions after source and staging removal", async (t) => {
+  const { config, db, source, target, run } = await fixture(t);
+  await fs.writeFile(source, invalid);
+  await duringOpen(async (path, handle) => {
+    if (path === target) handle.sync = async () => { throw new Error("Interrupted"); };
+  }, run);
+  const temporary = db.prepare("SELECT temporary_path FROM transfers").get()!.temporary_path;
+  // Reproduce a legacy transfer that deleted the files before the history
+  // update failed with a duplicate archive_active_path.
+  await fs.unlink(String(temporary));
+  await fs.unlink(source);
+  db.exec(
+    "INSERT INTO archives(id,library_id,path,location,status,created_at,updated_at) " +
+    "SELECT 'old',library_id,path,'quarantine','quarantined',created_at,updated_at FROM archives",
+  );
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal((await recoverTransfers(db, config)).size, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM results").get()!.n, 1);
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id='old'").get()!.status, "missing");
+  assert.equal(await fs.readFile(target, "utf8"), invalid);
+});
