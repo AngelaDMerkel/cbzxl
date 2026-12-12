@@ -220,6 +220,44 @@ test("authenticated browser shows accurate history, navigable trends and valid r
   }
 });
 
+test("renaming from a stale Library form leaves a paused lossy queue untouched", async (t) => {
+  const { db, config, connect, library } = await fixture(t);
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    const form = page.locator("#settings-form");
+    const enable = form.locator("[name=enabled]");
+    const name = form.locator("[name=name]");
+    const save = form.getByRole("button", { name: "Save settings" });
+    await page.locator("#settings-button").click();
+    await name.fill("New name");
+    const response = await page.request.patch(new URL("/api/settings", page.url()).href, {
+      headers: { Authorization: "Bearer " + config.token, "X-CBZXL-Request": "1" },
+      data: { name: library.name, enabled: false, effort: 4 },
+    });
+    assert.equal(response.status(), 200);
+    db.prepare(`
+      INSERT INTO runs(id,library_id,source,status,policy_json,queued_at)
+        VALUES('paused',?,'manual','queued','{"mode":"lossy"}',?)
+    `).run(library.id, now());
+    await form.getByText(/changed elsewhere/).waitFor();
+    assert.ok(await save.isDisabled());
+    assert.equal(await name.inputValue(), "New name");
+    await page.locator("#settings-button").click();
+    await page.locator("#settings-button").click();
+    await form.waitFor();
+    assert.equal(await enable.isChecked(), false);
+    await name.fill("New name");
+    await save.click();
+    await page.getByText("Settings saved.", { exact: true }).waitFor();
+    assert.equal(db.prepare("SELECT enabled FROM libraries").get()?.enabled, 0);
+    assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "queued");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("schedule acknowledgements and polls never confirm a newer unsaved draft", async (t) => {
   const { connect, config } = await fixture(t);
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });

@@ -3,6 +3,8 @@ import type { getSchedule, Schedule } from "../src/schedule.ts";
 
 type ScheduleState = ReturnType<typeof getSchedule>;
 interface Settings {
+  version: string;
+  scheduleState: ScheduleState;
   library: { name: string; enabled: number };
   effort: number;
   paths: { source: string; converted: string | null; quarantine: string | null };
@@ -158,113 +160,93 @@ interface Actions {
   refresh: () => Promise<void>;
 }
 
-type Draft = { baseVersion: ScheduleState["version"] };
+type Draft = { baseVersion: string | null };
 
-// The form owns the unsaved values. Each edit gets a new identity so a late
-// acknowledgement can only confirm the exact draft that was submitted.
-function scheduleEditor(api: Actions["api"], settings: Settings, initial: ScheduleState) {
-  let saved = initial;
-  let draft: Draft | null = null;
-  let saving = false;
-  let allowed = !!settings.library.enabled;
-  const submit = schedule.querySelector<HTMLButtonElement>("button.primary")!;
+function renderLibrary(data: Settings) {
+  field(library, "name").value = data.library.name;
+  field(library, "effort").value = String(data.effort);
+  enabled(library).checked = !!data.library.enabled;
+  updateOptions(library);
+  byId("library-source").textContent = data.paths.source;
+  byId("library-converted").textContent = data.paths.converted ?? "Replace in place";
+  byId("library-quarantine").textContent = data.paths.quarantine ?? "Keep originals in source";
+  byId("library-limits").textContent = data.limits.threads +
+    (data.limits.threads === 1 ? " CPU thread · " : " CPU threads · ") +
+    data.limits.memoryMb.toLocaleString() + " MB";
+}
 
-  function populate() {
-    loadOptions(schedule, settings, saved.schedule);
-    loadRecurrence(saved.schedule);
-  }
-
-  function render() {
-    const conflict = !!draft && draft.baseVersion !== saved.version;
-    submit.disabled = saving || conflict;
-    const status = !saved.schedule?.enabled ? "Off" : !allowed || saved.error ? "Paused" : "On";
-    byId("schedule-state").textContent = saving ? "Saving…"
-      : draft ? "Unsaved changes · currently " + status.toLowerCase() : status;
-    const error = conflict
-      ? "The schedule changed elsewhere. Your draft is unsaved. Reopen Settings to load the saved schedule."
-      : saved.error;
-    byId("schedule-error").hidden = !error;
-    byId("schedule-error").textContent = error ?? "";
-    preview(saved, allowed, !!draft);
-    if (conflict) byId("schedule-next").textContent = "This draft can’t replace the newer schedule.";
-  }
-
-  populate();
-  render();
-
-  return {
-    edit() {
-      draft = { baseVersion: draft ? draft.baseVersion : saved.version };
-      render();
-    },
-
-    async save() {
-      if (submit.disabled) return;
-      const submitted = draft;
-      const input = {
-        version: saved.version, ...recurrence(), enabled: enabled(schedule).checked, ...runOptions(schedule),
-      };
-      saving = true;
-      render();
-      try {
-        saved = await api<ScheduleState>("schedule", "PUT", input);
-        if (submitted === draft) {
-          draft = null;
-          if (!schedule.hidden) feedback.textContent = "Schedule saved.";
-        } else {
-          // Later edits build on our own successful save, not on a different client's.
-          draft = { baseVersion: saved.version };
-        }
-      } catch (error) {
-        if (!(error instanceof Error && "status" in error && error.status === 409)) throw error;
-        saved = await api<ScheduleState>("schedule");
-        if (!draft) {
-          populate();
-          feedback.textContent = "The schedule changed elsewhere. The saved schedule has been reloaded.";
-        }
-      } finally {
-        saving = false;
-        render();
-      }
-    },
-
-    async sync(libraryEnabled: boolean, isCurrent: () => boolean) {
-      if (saving) return;
-      const before = saved;
-      const fresh = await api<ScheduleState>("schedule");
-      if (saving || before !== saved || !isCurrent()) return;
-      const changed = fresh.version !== saved.version;
-      if (!changed && fresh.nextRun === saved.nextRun && allowed === libraryEnabled) return;
-      allowed = libraryEnabled;
-      saved = fresh;
-      if (changed) {
-        if (!schedule.hidden) feedback.textContent = "";
-        if (!draft) populate();
-      }
-      render();
-    },
-  };
+function versionOf(form: HTMLFormElement, data: Settings) {
+  return form === library ? data.version : data.scheduleState.version;
 }
 
 export function bindSettings({ api, action, refresh }: Actions) {
   const section = byId("settings");
   const toggle = byId<HTMLButtonElement>("settings-button");
   const selectLibrary = setupTabs();
-  let editor: ReturnType<typeof scheduleEditor> | null = null;
-  let defaultEffort: number;
   const fields = byId<HTMLTemplateElement>("run-fields");
   for (const form of [once, schedule])
     form.querySelector(".settings-footer")!.before(fields.content.cloneNode(true));
 
-  function availability(allowed: boolean) {
+  // The forms hold the editable values. Each edit receives a new identity,
+  // while its base version stays fixed until the server accepts the write.
+  const drafts = new Map<HTMLFormElement, Draft>();
+  let saved: Settings | null = null;
+  let saving: HTMLFormElement | null = null;
+
+  function renderState(data: Settings) {
+    const allowed = !!data.library.enabled;
+    const state = data.scheduleState;
+    const conflict = (form: HTMLFormElement) =>
+      drafts.has(form) && drafts.get(form)!.baseVersion !== versionOf(form, data);
+    for (const form of [library, schedule])
+      form.querySelector<HTMLButtonElement>("button.primary")!.disabled = saving === form || conflict(form);
+
+    const libraryHint = library.querySelector<HTMLElement>(".settings-footer span")!;
+    libraryHint.textContent = conflict(library)
+      ? "The library changed elsewhere. Reopen Settings before saving."
+      : drafts.has(library) ? "Unsaved changes." : "New runs use lossless conversion by default.";
     once.querySelector<HTMLButtonElement>("button.primary")!.disabled = !allowed;
     byId("once-hint").textContent = allowed
       ? "These options won’t change your schedule."
       : "Enable new runs in Library first.";
+
+    const dirty = drafts.has(schedule);
+    const status = !state.schedule?.enabled ? "Off" : !allowed || state.error ? "Paused" : "On";
+    byId("schedule-state").textContent = saving === schedule ? "Saving…"
+      : dirty ? "Unsaved changes · currently " + status.toLowerCase() : status;
+    const error = conflict(schedule)
+      ? "The schedule changed elsewhere. Your draft is unsaved. Reopen Settings to load the saved schedule."
+      : state.error;
+    byId("schedule-error").hidden = !error;
+    byId("schedule-error").textContent = error ?? "";
+    preview(state, allowed, dirty);
+    if (conflict(schedule)) byId("schedule-next").textContent = "This draft can’t replace the newer schedule.";
+  }
+
+  function reconcile(next: Settings) {
+    const previous = saved;
+    saved = next;
+    if (!previous) loadOptions(once, next);
+    else if (previous.effort !== next.effort && Number(field(once, "effort").value) === previous.effort) {
+      field(once, "effort").value = String(next.effort);
+      updateOptions(once);
+    }
+    for (const form of [library, schedule]) {
+      if (previous && versionOf(form, previous) === versionOf(form, next)) continue;
+      if (!form.hidden) feedback.textContent = "";
+      if (drafts.has(form)) continue;
+      if (form === library) renderLibrary(next);
+      else {
+        loadOptions(schedule, next, next.scheduleState.schedule);
+        loadRecurrence(next.scheduleState.schedule);
+      }
+    }
+    renderState(next);
   }
 
   function close() {
-    editor = null;
+    saved = null;
+    drafts.clear();
     section.hidden = true;
     byId("overview").hidden = false;
     toggle.textContent = "Settings";
@@ -272,24 +254,8 @@ export function bindSettings({ api, action, refresh }: Actions) {
   }
 
   toggle.onclick = () => void action(async () => {
-    if (editor) return close();
-    const [data, saved] = await Promise.all([
-      api<Settings>("settings"), api<ScheduleState>("schedule"),
-    ]);
-    defaultEffort = data.effort;
-    field(library, "name").value = data.library.name;
-    field(library, "effort").value = String(defaultEffort);
-    enabled(library).checked = !!data.library.enabled;
-    updateOptions(library);
-    byId("library-source").textContent = data.paths.source;
-    byId("library-converted").textContent = data.paths.converted ?? "Replace in place";
-    byId("library-quarantine").textContent = data.paths.quarantine ?? "Keep originals in source";
-    byId("library-limits").textContent = data.limits.threads +
-      (data.limits.threads === 1 ? " CPU thread · " : " CPU threads · ") +
-      data.limits.memoryMb.toLocaleString() + " MB";
-    loadOptions(once, data);
-    editor = scheduleEditor(api, data, saved);
-    availability(!!data.library.enabled);
+    if (saved) return close();
+    reconcile(await api<Settings>("settings"));
     byId("overview").hidden = true;
     section.hidden = false;
     toggle.textContent = "Overview";
@@ -297,9 +263,13 @@ export function bindSettings({ api, action, refresh }: Actions) {
   });
 
   function onEdit(form: HTMLFormElement) {
+    if (!saved) return;
     feedback.textContent = "";
     updateOptions(form);
-    if (form === schedule) editor?.edit();
+    if (form === once) return;
+    const existing = drafts.get(form);
+    drafts.set(form, { baseVersion: existing ? existing.baseVersion : versionOf(form, saved) });
+    renderState(saved);
   }
 
   byId("select-days").onclick = () => {
@@ -308,17 +278,37 @@ export function bindSettings({ api, action, refresh }: Actions) {
     onEdit(schedule);
   };
 
-  async function saveLibrary() {
-    const effort = Number(field(library, "effort").value);
-    const allow = enabled(library).checked;
-    await api("settings", "PATCH", { name: field(library, "name").value, effort, enabled: allow });
-    if (Number(field(once, "effort").value) === defaultEffort) {
-      field(once, "effort").value = String(effort);
-      updateOptions(once);
+  async function save(form: HTMLFormElement) {
+    if (!saved || form.querySelector<HTMLButtonElement>("button.primary")!.disabled) return;
+    const submitted = drafts.get(form);
+    const version = versionOf(form, saved);
+    saving = form;
+    renderState(saved);
+    try {
+      const next = form === library
+        ? await api<Settings>("settings", "PATCH", {
+            version, name: field(library, "name").value,
+            effort: Number(field(library, "effort").value), enabled: enabled(library).checked,
+          })
+        : { ...saved, scheduleState: await api<ScheduleState>("schedule", "PUT", {
+            version, ...recurrence(), enabled: enabled(schedule).checked, ...runOptions(schedule),
+          }) };
+      const unchanged = submitted === drafts.get(form);
+      if (unchanged) drafts.delete(form);
+      else drafts.set(form, { baseVersion: versionOf(form, next) });
+      reconcile(next);
+      if (unchanged && !form.hidden)
+        feedback.textContent = form === library ? "Settings saved." : "Schedule saved.";
+    } catch (error) {
+      if (!(error instanceof Error && "status" in error && error.status === 409)) throw error;
+      reconcile(await api<Settings>("settings"));
+      if (!drafts.has(form) && !form.hidden)
+        feedback.textContent = "The settings changed elsewhere. The saved values have been reloaded.";
+    } finally {
+      saving = null;
+      if (saved) renderState(saved);
     }
-    defaultEffort = effort;
-    if (!library.hidden) feedback.textContent = "Settings saved.";
-    await refresh();
+    if (form === library) await refresh();
   }
 
   for (const form of [library, once, schedule]) {
@@ -327,8 +317,7 @@ export function bindSettings({ api, action, refresh }: Actions) {
       event.preventDefault();
       void action(async () => {
         feedback.textContent = "";
-        if (form === schedule) return editor?.save();
-        if (form === library) return saveLibrary();
+        if (form !== once) return save(form);
         await api("runs", "POST", runOptions(once));
         close();
         await refresh();
@@ -336,10 +325,14 @@ export function bindSettings({ api, action, refresh }: Actions) {
     };
   }
 
-  return async (libraryEnabled: boolean) => {
-    const session = editor;
-    if (!session) return;
-    availability(libraryEnabled);
-    await session.sync(libraryEnabled, () => session === editor);
+  // Ignore responses from a prior session, a concurrent save or an older read.
+  return async () => {
+    if (!saved || saving) return;
+    const before = saved;
+    const next = await api<Settings>("settings");
+    if (saving || before !== saved) return;
+    if (before.version !== next.version || before.scheduleState.version !== next.scheduleState.version ||
+        before.scheduleState.nextRun !== next.scheduleState.nextRun)
+      reconcile(next);
   };
 }

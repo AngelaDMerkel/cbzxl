@@ -91,6 +91,32 @@ test("readiness distinguishes a stopped worker from a processing error", async (
   assert.equal((await request("GET", "/live")).status, 200);
 });
 
+test("a stale rename cannot resume a library with queued lossy work", async (t) => {
+  const { request, db, wake } = fixture(t);
+  const initial = (await request("GET", "/api/settings")).data as { version: string };
+  const queued = await request("POST", "/api/runs", { policy: { mode: "lossy", distance: 1 } });
+  assert.equal(queued.status, 202);
+  wake.mock.resetCalls();
+  const stale = await request("PATCH", "/api/settings", {
+    version: initial.version, name: "Renamed", enabled: true, effort: 7,
+  }, async () => {
+    const pause = await request("PATCH", "/api/settings", {
+      version: initial.version, name: "Books", enabled: false, effort: 5,
+    });
+    assert.equal(pause.status, 200);
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(wake.mock.callCount(), 0);
+  assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "queued");
+  const latest = (await request("GET", "/api/settings")).data as {
+    library: { name: string; enabled: number }; version: string; effort: number;
+  };
+  assert.notEqual(latest.version, initial.version);
+  assert.equal(latest.library.enabled, 0);
+  assert.equal(latest.library.name, "Books");
+  assert.equal(latest.effort, 5);
+});
+
 test("review and reopen events preserve the previous decision with its timestamp", async (t) => {
   const { db, request } = fixture(t);
   db.exec(`

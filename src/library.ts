@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
 import type { Formats } from "./archive.ts";
@@ -463,8 +463,13 @@ export function snapshot(db: DatabaseSync, library: string): void {
     formatsJson,
   );
 }
-export function settings(db: DatabaseSync, library: Library, effort: number) {
-  return { library, effort: setting<number>(db, "effort", effort) };
+export function settings(db: DatabaseSync, library: Library, defaultEffort: number) {
+  const effort = setting<number>(db, "effort", defaultEffort);
+  // Version the editable values, independent of archive and queue activity.
+  const version = createHash("sha256")
+    .update(json([library.id, library.root_path, library.name, library.enabled, effort]))
+    .digest("hex");
+  return { library, effort, version };
 }
 export function updateSettings(
   db: DatabaseSync,

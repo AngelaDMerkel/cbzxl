@@ -352,7 +352,7 @@ async function refresh() {
   const data = await api<Overview>("overview");
   online = true;
   renderOverview(data);
-  await refreshSettings(!!data.library.enabled);
+  await refreshSettings();
   const key = JSON.stringify([data.snapshotId, new Date().toISOString().slice(0, 10)]);
   if (key !== chartKey) {
     await trends();

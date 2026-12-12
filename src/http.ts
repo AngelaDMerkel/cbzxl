@@ -125,6 +125,13 @@ function requireQueueSpace(db: DatabaseSync, enabled: number) {
   if (Number(pending.n) >= 20) throw new HttpError(409, "The job queue is full");
 }
 
+// Check the client's snapshot after reading the body, with no await before
+// the write. Older API clients can still submit unconditional updates.
+function checkVersion(input: Record<string, unknown>, current: string | null) {
+  if (input.version !== undefined && input.version !== current)
+    throw new HttpError(409, "The saved settings changed. Reload them before saving again.");
+}
+
 function offline(config: Config, location: unknown, status: unknown) {
   return status === "offline" ||
     (location === "converted" && !config.converted) ||
@@ -296,9 +303,7 @@ export function applicationServer(
       }
       if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
         if (method === "PUT") {
-          // Check after reading the full body, with no await before the write.
-          if (input.version !== undefined && input.version !== getSchedule(db, library).version)
-            throw new HttpError(409, "The saved schedule changed. Reload it before saving again.");
+          checkVersion(input, getSchedule(db, library).version);
           // A reduced CPU_LIMIT must not prevent turning off an old schedule.
           const policy = runPolicy(input.policy, input.enabled === false ? 64 : config.threads);
           saveSchedule(db, library, input, policy);
@@ -306,9 +311,21 @@ export function applicationServer(
         send(response, 200, getSchedule(db, library));
         return;
       }
-      if (method === "GET" && path === "/api/settings") {
+      if (path === "/api/settings" && (method === "GET" || method === "PATCH")) {
+        if (method === "PATCH") {
+          checkVersion(input, settings(db, library, config.effort).version);
+          const name = text(input.name, "Library name", 100);
+          const effort = numberSetting(input.effort, config.effort, 1, 10, "effort");
+          if (typeof input.enabled !== "boolean")
+            throw new HttpError(400, "enabled must be a boolean");
+          updateSettings(db, library, name, input.enabled, effort);
+          if (input.enabled && !library.enabled) worker.wake();
+        }
+        const current = method === "PATCH" ? activeLibrary(db, config.source) : library;
         send(response, 200, {
-          ...settings(db, library, config.effort),
+          ...(method === "PATCH" ? { ok: true } : {}),
+          ...settings(db, current, config.effort),
+          scheduleState: getSchedule(db, current),
           paths: {
             source: config.source,
             converted: config.converted ?? null,
@@ -316,16 +333,6 @@ export function applicationServer(
           },
           limits: { threads: config.threads, memoryMb: config.memoryMb },
         });
-        return;
-      }
-      if (method === "PATCH" && path === "/api/settings") {
-        const name = text(input.name, "Library name", 100),
-          effort = numberSetting(input.effort, config.effort, 1, 10, "effort");
-        if (typeof input.enabled !== "boolean")
-          throw new HttpError(400, "enabled must be a boolean");
-        updateSettings(db, library, name, input.enabled, effort);
-        if (input.enabled && !library.enabled) worker.wake();
-        send(response, 200, { ok: true });
         return;
       }
       if (method === "POST" && path === "/api/runs") {
