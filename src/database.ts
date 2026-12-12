@@ -60,6 +60,19 @@ export function openDatabase(path: string): DatabaseSync {
       db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
     else if (db.prepare("PRAGMA user_version").get()!["user_version"] !== 1)
       throw new Error("Unsupported database schema version");
+    // Additive v1 changes also apply to installed databases. Take the queued
+    // root from the persisted library, never from the incoming environment.
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name='library_root'").get()) {
+      db.exec(`
+        ALTER TABLE runs ADD COLUMN library_root TEXT;
+        UPDATE runs SET library_root=(SELECT root_path FROM libraries WHERE id=runs.library_id)
+          WHERE status='queued' AND source<>'import';
+      `);
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS archive_history_path ON archives(library_id,path);
+      CREATE INDEX IF NOT EXISTS results_history_path ON results(path,run_id);
+    `);
     db.exec("COMMIT");
     return db;
   } catch (error) {
