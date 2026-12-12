@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { parsePolicy } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
 import { activeLibrary, enqueue, nextRun, updateSettings } from "../src/library.ts";
-import { checkSchedule, getSchedule, nextOccurrence, saveSchedule, startScheduler } from "../src/schedule.ts";
+import { nextOccurrence } from "../src/recurrence.ts";
+import { checkSchedule, getSchedule, saveSchedule, startScheduler } from "../src/schedule.ts";
 
 const started = Date.parse("2026-01-01T10:12:13.000Z");
 const hour = 3_600_000;
