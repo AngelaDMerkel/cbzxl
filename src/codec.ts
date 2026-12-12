@@ -146,12 +146,14 @@ async function info(
     tools.imagemagick === "magick"
       ? [
           "identify",
+          ...imageArgs(config),
           "-ping",
           "-format",
           "%w|%h|%z|%[colorspace]|%[orientation]|%[profiles]\n",
           path,
         ]
       : [
+          ...imageArgs(config),
           "-ping",
           path,
           "-format",
@@ -351,7 +353,12 @@ export async function convertPage(
   const decoded =
     attempt + ".decoded" +
     (entry.format === "JPEG" && policy.mode === "lossless" ? ".jpg" : ".png");
-  await command(tools.decoder, [output, decoded, "--quiet"], config, signal);
+  await command(
+    tools.decoder,
+    [output, decoded, "--num_threads=" + config.threads, "--quiet"],
+    config,
+    signal,
+  );
   const decodedInfoFile = await identity(decoded).catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return null;

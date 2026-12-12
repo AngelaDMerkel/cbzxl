@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,3 +56,31 @@ for (const format of ["BMP", "TIFF"] as const) {
     );
   });
 }
+
+test("native page conversion limits threads and ImageMagick memory throughout", async (t) => {
+  const { entry, output, policy, config, tools } = await fixture(t, "BMP");
+  const calls = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  try {
+    const conversion = await convertPage(entry, output, policy, tools, config);
+    assert.equal(conversion.result.outcome, "converted");
+    const observed = new Set<string>();
+    for (const call of calls.mock.calls) {
+      const [binary, args] = call.arguments;
+      observed.add(binary);
+      if (binary === tools.imagemagick) {
+        const index = args.indexOf("-limit");
+        assert.deepEqual(args.slice(index, index + 12), [
+          "-limit", "memory", "128MiB",
+          "-limit", "map", "0",
+          "-limit", "disk", "512MiB",
+          "-limit", "thread", "1",
+        ]);
+      } else assert.ok(args.includes("--num_threads=1"));
+    }
+    assert.deepEqual(observed, new Set(Object.values(tools)));
+  } finally {
+    calls.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
