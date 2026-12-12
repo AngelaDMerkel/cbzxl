@@ -33,7 +33,7 @@ async function fixture() {
   };
 }
 
-test("legacy dry run preserves source; success verifies history, removes source, and is repeatable", async () => {
+test("dry run and import retain the source until explicit verified cleanup", async () => {
   const f = await fixture();
   legacy(f.source);
   try {
@@ -42,7 +42,12 @@ test("legacy dry run preserves source; success verifies history, removes source,
     assert.equal(dry.counts.archives, 1);
     assert.equal(await hashFile(f.source), before);
     await assert.rejects(fs.stat(f.target));
-    const report = await migrate(f);
+    const kept = await migrate(f);
+    assert.equal(kept.status, "completed");
+    assert.equal(kept.sourceRemoved, false);
+    assert.equal(await hashFile(f.source), before);
+    assert.equal((await migrate(f)).sourceRemoved, false);
+    const report = await migrate({ ...f, removeSource: true });
     assert.equal(report.sourceRemoved, true);
     await assert.rejects(fs.stat(f.source));
     const db = openDatabase(f.target);
@@ -85,11 +90,14 @@ test("published destination survives a cleanup failure and retry does not duplic
     return unlink(path);
   });
   try {
-    await assert.rejects(migrate(f), /cleanup failure/);
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /cleanup failure/,
+    );
     await fs.stat(f.source);
     await fs.stat(f.target);
     failure.mock.restore();
-    const report = await migrate(f);
+    const report = await migrate({ ...f, removeSource: true });
     assert.equal(report.sourceRemoved, true);
     const db = new DatabaseSync(f.target, { readOnly: true });
     assert.equal(
@@ -116,13 +124,19 @@ test("recovery completes a receipt interrupted after the old database was remove
     if (String(path) === f.source) throw new Error("interrupted after removal");
   });
   try {
-    await assert.rejects(migrate(f), /interrupted after removal/);
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /interrupted after removal/,
+    );
     await assert.rejects(fs.stat(f.source));
     failure.mock.restore();
     const receipt = await migrate(f);
     assert.equal(receipt.status, "completed");
     assert.equal(receipt.sourceRemoved, true);
-    assert.equal((await migrate(f)).status, "completed");
+    assert.equal(
+      (await migrate({ ...f, removeSource: true })).status,
+      "completed",
+    );
   } finally {
     failure.mock.restore();
     await fs.rm(f.dir, { recursive: true, force: true });
@@ -148,7 +162,10 @@ test("a destination changed after publication cannot authorize source deletion",
     },
   );
   try {
-    await assert.rejects(migrate(f), /destination changed/i);
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /destination changed/i,
+    );
     assert.equal(await hashFile(f.source), original);
     await fs.stat(f.target);
     const report = JSON.parse(
@@ -179,7 +196,10 @@ test("a replaced publication inode cannot authorize source cleanup even with ide
     },
   );
   try {
-    await assert.rejects(migrate(f), /destination changed/i);
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /destination changed/i,
+    );
     assert.equal(await hashFile(f.source), original);
   } finally {
     failure.mock.restore();
@@ -206,6 +226,13 @@ test("captured Python v3 schema and real Rust v5 schema remain valid migration i
       const report = await migrate(f);
       assert.equal(report.sourceKind, kind);
       assert.equal(report.counts.libraries, 1);
+      assert.ok(report.omittedTables.includes("schema_migrations"));
+      if (kind === "python-v3")
+        assert.deepEqual(report.omittedTables.sort(), [
+          "archive_format_stats",
+          "conversion_profiles",
+          "schema_migrations",
+        ]);
       const target = new DatabaseSync(f.target, { readOnly: true });
       verifyDatabase(target);
       if (kind === "python-v3") {
@@ -247,14 +274,17 @@ test("interruption immediately after publication retains a durable receipt for r
     },
   );
   try {
-    await assert.rejects(migrate(f), /interruption/);
+    await assert.rejects(migrate({ ...f, removeSource: true }), /interruption/);
     const report = JSON.parse(
       await fs.readFile(f.target + ".migration.json", "utf8"),
     );
     assert.equal(report.status, "prepared");
     await fs.stat(f.source);
     failure.mock.restore();
-    assert.equal((await migrate(f)).status, "completed");
+    assert.equal(
+      (await migrate({ ...f, removeSource: true })).status,
+      "completed",
+    );
   } finally {
     failure.mock.restore();
     await fs.rm(f.dir, { recursive: true, force: true });
@@ -267,7 +297,7 @@ test("unrecognized input, pending replacements and unrelated destinations never 
     let db = new DatabaseSync(f.source);
     db.exec("CREATE TABLE unrelated(n INTEGER)");
     db.close();
-    await assert.rejects(migrate(f), /Unrecognized/);
+    await assert.rejects(migrate({ ...f, removeSource: true }), /Unrecognized/);
     await fs.stat(f.source);
     await fs.rm(f.source);
     legacy(f.source);
@@ -276,7 +306,10 @@ test("unrecognized input, pending replacements and unrelated destinations never 
       "CREATE TABLE archive_commit_intents(path TEXT);INSERT INTO archive_commit_intents VALUES ('Book.cbz')",
     );
     db.close();
-    await assert.rejects(migrate(f), /pending archive replacements/);
+    await assert.rejects(
+      migrate({ ...f, removeSource: true }),
+      /pending archive replacements/,
+    );
     await fs.stat(f.source);
     db = new DatabaseSync(f.source);
     db.exec("DROP TABLE archive_commit_intents");
@@ -285,7 +318,7 @@ test("unrecognized input, pending replacements and unrelated destinations never 
     db.exec("CREATE TABLE unrelated(n INTEGER)");
     db.close();
     const before = await hashFile(f.target);
-    await assert.rejects(migrate(f), /unrelated/);
+    await assert.rejects(migrate({ ...f, removeSource: true }), /unrelated/);
     assert.equal(await hashFile(f.target), before);
     await fs.stat(f.source);
   } finally {
@@ -306,7 +339,12 @@ test("migration snapshots committed WAL data left by an interrupted writer", asy
     child.kill("SIGKILL");
     await once(child, "exit");
     assert.ok((await fs.stat(f.source + "-wal")).size > 0);
-    const report = await migrate(f);
+    const dry = await migrate({ ...f, dryRun: true });
+    assert.equal(dry.counts.archives, 2);
+    const kept = await migrate(f);
+    assert.equal(kept.sourceRemoved, false);
+    assert.equal(kept.counts.archives, 2);
+    const report = await migrate({ ...f, removeSource: true });
     assert.equal(report.counts.archives, 2);
     await assert.rejects(fs.stat(f.source));
     const target = new DatabaseSync(f.target, { readOnly: true });
@@ -341,12 +379,18 @@ for (const kind of ["python", "rust"] as const)
             "CREATE TABLE " +
             (kind === "rust" ? "policies" : "conversion_profiles") +
             "(id TEXT);" +
-            "CREATE TABLE archives(id INTEGER,library_id TEXT,path TEXT,original_size INTEGER,final_size INTEGER,review_status TEXT);" +
-            "INSERT INTO archives VALUES(1,'lib','one.cbz',1000,800,'open');INSERT INTO archives VALUES(2,'lib','two.cbz',1000,1000,'open');" +
+            "CREATE TABLE archives(id INTEGER,library_id TEXT,path TEXT," +
+            (kind === "rust"
+              ? "baseline_size INTEGER,current_size INTEGER"
+              : "original_size INTEGER,final_size INTEGER") +
+            ",review_status TEXT,status TEXT DEFAULT 'processed');" +
+            "INSERT INTO archives VALUES(1,'lib','one.cbz',1000,800,'open','processed');INSERT INTO archives VALUES(2,'lib','two.cbz',1000,1000,'open','processed');" +
             "CREATE TABLE jobs(id TEXT,library_id TEXT,status TEXT,policy_json TEXT);INSERT INTO jobs VALUES('job','lib','succeeded','{}');" +
             "CREATE TABLE " +
             archiveTable +
-            "(id INTEGER,job_id TEXT,archive_id INTEGER,path TEXT,outcome TEXT);" +
+            "(id INTEGER,job_id TEXT,archive_id INTEGER,path TEXT," +
+            (kind === "rust" ? "outcome" : "status") +
+            " TEXT);" +
             "INSERT INTO " +
             archiveTable +
             " VALUES(10,'job',1,'one.cbz','optimized');INSERT INTO " +
@@ -408,3 +452,60 @@ for (const kind of ["python", "rust"] as const)
       }
     },
   );
+
+test("unrelated, malformed, ambiguous and unsupported schemas never publish or remove data", async () => {
+  const v3 = await fs.readFile(
+    new URL("./fixtures/python-v3.sql", import.meta.url),
+    "utf8",
+  );
+  const data =
+    "CREATE TABLE source_data(important TEXT); INSERT INTO source_data VALUES('must survive');";
+  const v2 =
+    "CREATE TABLE converted_archives(path TEXT, original_size INTEGER, final_size INTEGER, status TEXT);";
+  for (const ddl of [
+    "CREATE TABLE converted_archives(unrelated TEXT);" + data,
+    v2.replace("original_size INTEGER", "original_size BLOB"),
+    v2 + data,
+    v3 + v2,
+    v3 + "INSERT INTO schema_migrations(version) VALUES(16);",
+    v3 + "ALTER TABLE archives RENAME COLUMN path TO unrelated;",
+    v3 + "ALTER TABLE archive_results RENAME COLUMN job_id TO unrelated;",
+  ]) {
+    const f = await fixture();
+    try {
+      const db = new DatabaseSync(f.source);
+      try {
+        db.exec(ddl);
+      } finally {
+        db.close();
+      }
+      const before = await hashFile(f.source);
+      for (const flags of [{ dryRun: true }, {}, { removeSource: true }]) {
+        await assert.rejects(
+          migrate({ ...f, ...flags }),
+          /Unrecognized|Unsupported/,
+        );
+        assert.equal(await hashFile(f.source), before);
+        await assert.rejects(fs.stat(f.target), { code: "ENOENT" });
+      }
+    } finally {
+      await fs.rm(f.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("source removal is incompatible with a dry run", async () => {
+  const f = await fixture();
+  try {
+    legacy(f.source);
+    const before = await hashFile(f.source);
+    await assert.rejects(
+      migrate({ ...f, dryRun: true, removeSource: true }),
+      /cannot be combined/,
+    );
+    assert.equal(await hashFile(f.source), before);
+    await assert.rejects(fs.stat(f.target), { code: "ENOENT" });
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});

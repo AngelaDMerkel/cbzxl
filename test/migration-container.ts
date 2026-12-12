@@ -45,6 +45,9 @@ try {
   assert.equal(run("--dry-run").status, "dry_run");
   await stat(source);
   assert.equal(run().status, "completed");
+  await stat(source);
+  assert.equal(run().sourceRemoved, false);
+  assert.equal(run("--remove-source").sourceRemoved, true);
   await assert.rejects(stat(source));
   const report = JSON.parse(
     await readFile(join(directory, "new.db.migration.json"), "utf8"),
@@ -68,7 +71,7 @@ try {
     "",
   );
   console.log(
-    "Migration container: dry run, import, source cleanup, repeat run and automatic removal passed.",
+    "Migration container: dry run, source preservation, explicit source cleanup, repeat run and automatic removal passed.",
   );
 } finally {
   try {

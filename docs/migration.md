@@ -6,10 +6,11 @@ history, review context, and available historical library snapshots. Saved
 policies and schedules start fresh; diagnostic events and derived caches are
 omitted.
 
-Stop both applications before migrating. The source database and its directory
-must be writable so the migrator can obtain SQLite locks and remove the source
-after success. Include existing WAL and SHM sidecar files in the configuration
-mount; do not copy just the main database out of a running application.
+Stop both applications and make a restorable backup before migrating. Include
+existing WAL and SHM sidecar files in the configuration mount. The destination
+directory must be writable. SQLite may also need to write lock sidecars in the
+source directory. The default migration opens the source database read-only
+and retains it.
 
 With Compose configured and the legacy database in `CONFIG_DIR`, run:
 
@@ -20,9 +21,10 @@ docker compose run --rm migrate /config/old.sqlite3
 docker compose up -d cbzxl
 ```
 
-Inspect the dry-run report before the second command. The real migration removes
-the old database after verified success. A separate backup is needed if you want
-to be able to return to the old application.
+Inspect the dry-run report before the import command. Check the detected
+format, row counts, root mappings and `omittedTables`, which lists populated
+tables excluded from the import. Both modes reject unrecognized, mixed or
+unsupported schemas before publishing a database.
 
 Build the migration image:
 
@@ -40,15 +42,22 @@ Remove `--dry-run` to perform the migration. The source and target must be
 different files. A dry run imports into a temporary database and validates it,
 but does not publish the target or remove the source.
 
-On success, the migrator removes the old database and writes
-`cbzxl.sqlite3.migration.json` alongside the new database. Keep a separate backup
-if you need the ability to return to an old application version.
+On success, the migrator writes `cbzxl.sqlite3.migration.json` alongside the
+new database. The default receipt has `sourceRemoved: false`. Keep the old
+database for rollback.
+
+If you explicitly want to delete the old database, verify your independent
+backup and add `--remove-source` to the import command. You can also rerun the
+same import with this flag before starting the app. The source and directory
+must be writable for removal. The migrator verifies both databases and the
+receipt before cleanup and refuses a changed destination. Do not combine
+`--remove-source` with `--dry-run`.
 
 The report contains the source format and digest, copied counts, omitted
 categories, warnings, destination digest, and cleanup status. Failed attempts
 write a separate report when the destination directory is writable. A failure
-before publication leaves the source in place. A cleanup failure leaves the
-verified destination and source available for a retry.
+before publication leaves the source in place. If source removal fails, the verified
+destination remains available. Retry with the same explicit cleanup flag.
 
 Run the same command again after resolving an interrupted migration. Its
 receipt prevents duplicate imports and permits safe completion of source

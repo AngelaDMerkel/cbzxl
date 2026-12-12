@@ -31,6 +31,7 @@ export interface MigrationOptions {
   target: string;
   sourceRoot: string;
   dryRun?: boolean;
+  removeSource?: boolean;
   maps?: Record<string, string>;
 }
 export interface MigrationReport {
@@ -48,6 +49,7 @@ export interface MigrationReport {
   finishedAt?: string;
   counts: Record<string, number>;
   omitted: string[];
+  omittedTables: string[];
   warnings: string[];
   error?: string;
 }
@@ -79,27 +81,120 @@ function tableNames(db: DatabaseSync): Set<string> {
       .map((row) => String(row["name"])),
   );
 }
-function detect(db: DatabaseSync, tables: Set<string>): Kind {
-  if (tables.has("converted_archives")) return "python-v2";
-  const version = tables.has("schema_migrations")
-    ? Number(
-        db
-          .prepare("SELECT max(version) AS version FROM schema_migrations")
-          .get()!["version"],
+// Check the signatures of the released formats before importing any history.
+// An empty table still needs a compatible schema. A mixed database must never
+// qualify for removal even if the recognized tables contain valid rows.
+function detect(
+  db: DatabaseSync,
+  tables: Set<string>,
+  report: MigrationReport,
+): Kind {
+  const required = (table: string, text: string[], integers: string[] = []) => {
+    const columns = new Map(
+      db
+        .prepare("SELECT name,type FROM pragma_table_info(?)")
+        .all(table)
+        .map((row) => [String(row.name), String(row.type).toUpperCase()]),
+    );
+    for (const name of [...text, ...integers]) {
+      const type = integers.includes(name) ? "INTEGER" : "TEXT";
+      if (columns.get(name) !== type)
+        throw new Error(
+          `Unrecognized source schema: expected ${table}.${name} ${type}`,
+        );
+    }
+  };
+  const v2 = tables.has("converted_archives");
+  const python = tables.has("conversion_profiles");
+  const rust = tables.has("policies");
+  if (Number(v2) + Number(python) + Number(rust) !== 1)
+    throw new Error("Unrecognized or ambiguous source database schema");
+
+  const copied = new Set<string>();
+  const omitted = new Set<string>();
+  if (v2) {
+    required(
+      "converted_archives",
+      ["path", "status"],
+      ["original_size", "final_size"],
+    );
+    if (tables.has("runs")) required("runs", ["id", "status"]);
+    if (tables.has("archive_results"))
+      required("archive_results", ["run_id", "path", "status"]);
+    for (const name of ["converted_archives", "runs", "archive_results"])
+      copied.add(name);
+  } else {
+    required("schema_migrations", [], ["version"]);
+    const versions = db
+      .prepare(
+        "SELECT min(version) AS first,max(version) AS last FROM schema_migrations",
       )
-    : 0;
-  if (tables.has("libraries") && tables.has("archives") && tables.has("jobs")) {
-    if (tables.has("conversion_profiles") && version >= 1 && version <= 15)
-      return "python-v3";
+      .get()!;
     if (
-      tables.has("policies") &&
-      tables.has("job_archive_outcomes") &&
-      version >= 1 &&
-      version <= 3
+      Number(versions.first) < 1 ||
+      Number(versions.last) > (rust ? 3 : 15) ||
+      !Number.isInteger(Number(versions.last))
     )
-      return "rust-v5";
+      throw new Error("Unsupported source schema version");
+    required(rust ? "policies" : "conversion_profiles", ["id"]);
+    required("libraries", ["id", "name", "root_path"]);
+    required(
+      "archives",
+      ["library_id", "path", "status"],
+      [
+        "id",
+        ...(rust
+          ? ["baseline_size", "current_size"]
+          : ["original_size", "final_size"]),
+      ],
+    );
+    required("jobs", ["id", "library_id", "status"]);
+    const results = rust ? "job_archive_outcomes" : "archive_results";
+    required(results, ["job_id", "path", rust ? "outcome" : "status"], ["id"]);
+    const pages = rust ? "page_outcomes" : "page_decisions";
+    if (tables.has(pages)) {
+      if (rust) required(pages, ["entry_path", "outcome"], ["job_outcome_id"]);
+      else required(pages, ["job_id", "entry_path", "path", "outcome"]);
+    }
+    for (const name of [
+      "libraries",
+      "archives",
+      "jobs",
+      results,
+      pages,
+      "review_actions",
+      rust ? "issues" : "archive_issues",
+      rust ? "library_snapshots" : "library_stat_snapshots",
+    ])
+      copied.add(name);
+    for (const name of [
+      "schema_migrations",
+      "maintenance_state",
+      "schedules",
+      "job_events",
+      rust ? "commit_intents" : "archive_commit_intents",
+      ...(rust
+        ? ["policies", "archive_formats", "imports"]
+        : [
+            "conversion_profiles",
+            "archive_format_stats",
+            "import_batches",
+            "library_dashboard_metrics",
+            "library_metric_state",
+            "job_progress_samples",
+          ]),
+    ])
+      omitted.add(name);
   }
-  throw new Error("Unrecognized or unsupported source database schema");
+  for (const table of tables) {
+    if (table.startsWith("sqlite_") || copied.has(table)) continue;
+    if (!omitted.has(table))
+      throw new Error("Unrecognized or mixed source database table: " + table);
+    // Names are restricted to the static list above.
+    if (db.prepare("SELECT 1 FROM " + table + " LIMIT 1").get())
+      report.omittedTables.push(table);
+  }
+  return v2 ? "python-v2" : rust ? "rust-v5" : "python-v3";
 }
 function insert(
   db: DatabaseSync,
@@ -499,6 +594,8 @@ async function companions(source: string): Promise<Map<string, Identity>> {
 export async function migrate(
   options: MigrationOptions,
 ): Promise<MigrationReport> {
+  if (options.dryRun && options.removeSource)
+    throw new Error("--dry-run and --remove-source cannot be combined");
   const sourcePath = resolve(options.source),
     targetPath = await canonicalDestination(options.target);
   const reportPath = targetPath + ".migration.json";
@@ -594,6 +691,7 @@ export async function migrate(
     sourceRemoved: false,
     startedAt: now(),
     counts: {},
+    omittedTables: [],
     omitted: [
       "saved_policies",
       "schedules",
@@ -609,13 +707,17 @@ export async function migrate(
   let workspace: string | undefined;
   try {
     workspace = await mkdtemp(resolve(dirname(targetPath), ".cbzxl-migrate-"));
-    // Exclusive WAL locking needs a writable handle; no source SQL is changed.
+    // Cleanup needs an exclusive writable handle. Ordinary imports are read-only.
     source = new DatabaseSync(sourcePath, {
-      readOnly: options.dryRun ?? false,
+      readOnly: !options.removeSource,
       timeout: 5000,
       readBigInts: true,
     });
-    source.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT");
+    source.exec(
+      options.removeSource
+        ? "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT"
+        : "BEGIN; SELECT count(*) FROM sqlite_master",
+    );
     const protectedFiles = await companions(sourcePath);
     const snapshot = resolve(workspace, "source.sqlite3");
     await backup(source, snapshot);
@@ -627,9 +729,7 @@ export async function migrate(
       const integrity = snapshotDb.prepare("PRAGMA integrity_check").all();
       if (integrity.length !== 1 || Object.values(integrity[0]!)[0] !== "ok")
         throw new Error("Source database failed integrity verification");
-      const tables = tableNames(snapshotDb),
-        kind = detect(snapshotDb, tables);
-      report.sourceKind = kind;
+      const tables = tableNames(snapshotDb);
       report.sourceDigest = await hashFile(snapshot);
       for (const pending of ["archive_commit_intents", "commit_intents"])
         if (
@@ -643,6 +743,8 @@ export async function migrate(
           throw new Error(
             "Reconcile pending archive replacements with the old application before migration",
           );
+      const kind = detect(snapshotDb, tables, report);
+      report.sourceKind = kind;
       let destinationIdentity: Identity;
       if (await exists(targetPath)) {
         destinationIdentity = await identity(targetPath);
@@ -758,6 +860,13 @@ export async function migrate(
         throw new Error(
           "Published destination changed; source cleanup refused",
         );
+      if (!options.removeSource) {
+        report.status = "completed";
+        report.sourceRemoved = false;
+        report.finishedAt = now();
+        await atomicJson(reportPath, report);
+        return report;
+      }
       await fs.unlink(sourcePath);
       report.sourceRemoved = true;
       source.close();
