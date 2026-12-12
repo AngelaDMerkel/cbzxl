@@ -283,13 +283,12 @@ function importRecords(
   }
   const primary = libraryRoots.keys().next().value!;
   if (
-    libraryRoots.size > 1 &&
-    !target
-      .prepare("SELECT 1 FROM libraries WHERE root_path=?")
-      .get(resolve(options.sourceRoot))
+    target
+      .prepare("SELECT count(*) AS n FROM libraries WHERE root_path=?")
+      .get(resolve(options.sourceRoot))!.n !== 1
   ) {
     throw new Error(
-      "Multiple legacy libraries require --map OLD_ROOT=SOURCE_DIR for the active library",
+      "Exactly one library must match SOURCE_DIR. Use --map OLD_ROOT=SOURCE_DIR for the active library",
     );
   }
   // shortcut: ID maps use memory proportional to history; use temporary SQL maps for multi-million-row imports.
@@ -591,11 +590,35 @@ async function companions(source: string): Promise<Map<string, Identity>> {
   return result;
 }
 
+// Native startup resolves library symlinks. The migration container may have
+// only /config mounted, so a root absent from its namespace must remain usable.
+async function libraryRoot(path: string): Promise<string> {
+  try {
+    return await fs.realpath(resolve(path));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return resolve(path);
+    throw error;
+  }
+}
+
 export async function migrate(
   options: MigrationOptions,
 ): Promise<MigrationReport> {
   if (options.dryRun && options.removeSource)
     throw new Error("--dry-run and --remove-source cannot be combined");
+  const maps = Object.fromEntries(
+    await Promise.all(
+      Object.entries(options.maps ?? {}).map(
+        async ([old, root]) => [old, await libraryRoot(root)] as const,
+      ),
+    ),
+  );
+  options = {
+    ...options,
+    sourceRoot: await libraryRoot(options.sourceRoot),
+    maps,
+  };
   const sourcePath = resolve(options.source),
     targetPath = await canonicalDestination(options.target);
   const reportPath = targetPath + ".migration.json";
