@@ -12,6 +12,7 @@ import {
 import { findTools } from "../src/codec.ts";
 import { openDatabase } from "../src/database.ts";
 import { activeLibrary, enqueue } from "../src/library.ts";
+import { legacyProtection } from "../src/legacy-fingerprints.ts";
 import { migrate } from "../src/migrate.ts";
 import { Worker } from "../src/worker.ts";
 
@@ -24,12 +25,14 @@ const book = Buffer.from(
 const python = "c57aa4b1f8847ecacf79a16bae4a479230897cb9";
 const rust = "202f070dafdf22a6aa4ed0c4a3af6a3a8415ef611c5e650ad38ae0b1f29f9230";
 
-for (const [format, signature, state] of [
-  ["python-v3", python, "lossy"],
-  ["rust-v5", rust, "lossy"],
-  ["rust-v5", python, "unknown"],
+for (const [format, signature, state, evidence] of [
+  ["python-v3", python, "lossy", "BLAKE2b"],
+  ["rust-v5", rust, "lossy", "BLAKE3"],
+  ["rust-v5", python, "unknown", "BLAKE2b"],
+  ["python-v3", null, "unknown", "missing signature"],
+  ["rust-v5", "not-a-valid-signature", "unknown", "malformed signature"],
 ] as const) {
-  test(`${format} retains ${state} protection through a rename before first discovery`, async (t) => {
+  test(`${format} rename with ${evidence} retains ${state} protection`, async (t) => {
     const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-legacy-signatures-"));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
     const books = join(root, "books");
@@ -130,3 +133,43 @@ for (const [format, signature, state] of [
     }
   });
 }
+
+test("size alone only protects unresolved imports in the same library", async (t) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-legacy-size-"));
+  const db = openDatabase(join(root, "cbzxl.db"));
+  t.after(async () => {
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const config = configFromEnv({ SOURCE_DIR: root });
+  const path = join(root, "new.cbz");
+  await fs.writeFile(path, book);
+  const check = () => legacyProtection(
+    db, "lib", path, book.length, config, new AbortController().signal,
+  );
+  db.exec(`
+    INSERT INTO libraries(id,name,root_path) VALUES
+      ('lib','Books','/books'), ('other','Other','/other');
+  `);
+  const insert = db.prepare(`
+    INSERT INTO archives(
+      id,library_id,path,size,lossy_state,legacy_json,fingerprint,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,'2026-01-01','2026-01-01')
+  `);
+  const missing = JSON.stringify({ content_fingerprint: null });
+  const valid = JSON.stringify({ fingerprint: "0".repeat(64) });
+  insert.run("native", "lib", "native.cbz", book.length, "unknown", "{}", null);
+  insert.run("fresh", "lib", "fresh.cbz", book.length, "unprocessed", missing, null);
+  insert.run("safe", "lib", "safe.cbz", book.length, "lossless", missing, null);
+  insert.run("other", "other", "other.cbz", book.length, "lossy", missing, null);
+  insert.run("bigger", "lib", "bigger.cbz", book.length + 1, "lossy", missing, null);
+  insert.run("legacy", "lib", "signature.cbz", book.length, "lossy", valid, null);
+  insert.run("sha", "lib", "sha.cbz", book.length, "unknown", missing, "a".repeat(64));
+  assert.equal(await check(), undefined);
+  // The signature lookup is built once, while SHA evidence can be learned
+  // during this scan. Compare against the live SHA for every candidate.
+  db.exec("UPDATE archives SET fingerprint=NULL WHERE id='sha'");
+  assert.equal(await check(), "unknown");
+  db.prepare("UPDATE archives SET fingerprint=? WHERE id='sha'").run("b".repeat(64));
+  assert.equal(await check(), undefined);
+});

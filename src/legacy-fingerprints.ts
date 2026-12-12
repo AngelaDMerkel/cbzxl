@@ -12,15 +12,20 @@ function indexLegacySignatures(db: DatabaseSync): void {
   db.exec(`
     CREATE TEMP TABLE legacy_signatures AS
       WITH history AS (
-        SELECT id, library_id,
+        SELECT id, library_id, size,
           lower(coalesce(json_extract(legacy_json, '$.content_fingerprint'),
                          json_extract(legacy_json, '$.fingerprint'))) AS digest
-        FROM archives WHERE legacy_json <> '{}'
+        FROM archives
+        WHERE legacy_json <> '{}' AND lossy_state IN ('lossy', 'unknown')
       )
-      SELECT id, library_id, CASE length(digest)
-        WHEN 40 THEN 'blake2b-160:' ELSE 'blake3:' END || digest AS signature
-      FROM history WHERE length(digest) IN (40, 64) AND digest NOT GLOB '*[^0-9a-f]*';
+      SELECT id, library_id, size,
+        CASE WHEN length(digest) IN (40, 64) AND digest NOT GLOB '*[^0-9a-f]*'
+          THEN CASE length(digest) WHEN 40 THEN 'blake2b-160:' ELSE 'blake3:' END || digest
+        END AS signature
+      FROM history;
     CREATE INDEX temp.legacy_lookup ON legacy_signatures(library_id, signature);
+    CREATE INDEX temp.legacy_size ON legacy_signatures(library_id, size)
+      WHERE signature IS NULL;
   `);
   indexed.add(db);
 }
@@ -83,31 +88,36 @@ export async function legacyProtection(
   signal: AbortSignal,
 ): Promise<"lossy" | "unknown" | undefined> {
   indexLegacySignatures(db);
-  if (
-    !db
-      .prepare("SELECT 1 FROM legacy_signatures WHERE library_id=? LIMIT 1")
-      .get(library)
-  )
-    return undefined;
-  if (size > config.maxArchiveBytes) return "unknown";
-  let keys: [string, string];
-  try {
-    keys = await signatures(path, size, config, signal);
-  } catch {
-    signal.throwIfAborted();
-    // The normal archive reader diagnoses invalid or unsupported files.
-    // Inability to verify legacy evidence cannot authorize lossy conversion.
-    return "unknown";
+  const signed = db.prepare(
+    "SELECT 1 FROM legacy_signatures WHERE library_id=? AND signature IS NOT NULL LIMIT 1",
+  ).get(library);
+  if (signed) {
+    if (size > config.maxArchiveBytes) return "unknown";
+    let keys: [string, string];
+    try {
+      keys = await signatures(path, size, config, signal);
+    } catch {
+      signal.throwIfAborted();
+      // The normal reader diagnoses invalid or unsupported files.
+      return "unknown";
+    }
+    const match = db.prepare(`
+      SELECT a.lossy_state FROM legacy_signatures s JOIN archives a ON a.id=s.id
+      WHERE s.library_id=? AND s.signature IN (?,?)
+      ORDER BY (a.lossy_state='lossy') DESC LIMIT 1
+    `).get(library, ...keys);
+    if (match) return match.lossy_state === "lossy" ? "lossy" : "unknown";
   }
-  const match = db
-    .prepare(
-      `
-    SELECT a.lossy_state FROM legacy_signatures s JOIN archives a ON a.id = s.id
-    WHERE s.library_id=? AND s.signature IN (?,?)
-    ORDER BY (a.lossy_state='lossy') DESC LIMIT 1
-  `,
-    )
-    .get(library, ...keys);
-  if (match) return match.lossy_state === "lossy" ? "lossy" : "unknown";
-  return undefined;
+
+  // An old book can move before its first scan. Without a usable signature,
+  // an equal byte count is ambiguous, never proof of a lossy conversion.
+  // Consult the live SHA because discovery may have just identified the book.
+  const unresolved = db.prepare(`
+    SELECT 1 FROM legacy_signatures s JOIN archives a ON a.id=s.id
+    WHERE s.library_id=? AND s.size=? AND s.signature IS NULL
+      AND (a.fingerprint IS NULL OR length(a.fingerprint)<>64
+           OR lower(a.fingerprint) GLOB '*[^0-9a-f]*')
+    LIMIT 1
+  `).get(library, size);
+  return unresolved ? "unknown" : undefined;
 }
