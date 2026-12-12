@@ -10,6 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { migrate } from "../src/migrate.ts";
+import { migrationMain } from "../src/migration-cli.ts";
 import { hashFile } from "../src/files.ts";
 import { openDatabase, verifyDatabase } from "../src/database.ts";
 
@@ -35,7 +36,7 @@ async function fixture() {
   };
 }
 
-test("dry run and import retain the source until explicit verified cleanup", async () => {
+test("dry run and repeat imports retain the original database", async () => {
   const f = await fixture();
   legacy(f.source);
   try {
@@ -49,9 +50,7 @@ test("dry run and import retain the source until explicit verified cleanup", asy
     assert.equal(kept.sourceRemoved, false);
     assert.equal(await hashFile(f.source), before);
     assert.equal((await migrate(f)).sourceRemoved, false);
-    const report = await migrate({ ...f, removeSource: true });
-    assert.equal(report.sourceRemoved, true);
-    await assert.rejects(fs.stat(f.source));
+    assert.equal(await hashFile(f.source), before);
     const db = openDatabase(f.target);
     try {
       verifyDatabase(db);
@@ -74,82 +73,38 @@ test("dry run and import retain the source until explicit verified cleanup", asy
     } finally {
       db.close();
     }
-    assert.equal((await migrate(f)).sourceRemoved, true);
+    assert.equal(await hashFile(f.source), before);
   } finally {
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
 
-test("published destination survives a cleanup failure and retry does not duplicate history", async (t) => {
+test("legacy receipts recover after an earlier migrator already removed the source", async () => {
   const f = await fixture();
-  legacy(f.source);
-  const unlink = fs.unlink;
-  const failure = t.mock.method(fs, "unlink", async (path: PathLike) => {
-    if (String(path) === f.source)
-      throw Object.assign(new Error("simulated source cleanup failure"), {
-        code: "EACCES",
-      });
-    return unlink(path);
-  });
   try {
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /cleanup failure/,
+    legacy(f.source);
+    const report = await migrate(f);
+    await fs.rename(f.source, f.source + ".backup");
+    await fs.writeFile(
+      f.target + ".migration.json",
+      JSON.stringify({ ...report, status: "published" }),
     );
-    await fs.stat(f.source);
-    await fs.stat(f.target);
-    failure.mock.restore();
-    const report = await migrate({ ...f, removeSource: true });
-    assert.equal(report.sourceRemoved, true);
+    const receipt = await migrate(f);
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.sourceRemoved, true);
+    assert.equal((await migrate(f)).status, "completed");
     const db = new DatabaseSync(f.target, { readOnly: true });
-    assert.equal(
-      db.prepare("SELECT count(*) AS n FROM archives").get()!["n"],
-      1,
-    );
-    assert.equal(
-      db.prepare("SELECT count(*) AS n FROM imports").get()!["n"],
-      1,
-    );
-    db.close();
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS n FROM imports").get()?.n, 1);
+    } finally {
+      db.close();
+    }
   } finally {
-    failure.mock.restore();
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
 
-for (const separateCleanup of [false, true]) {
-  test(`recovery completes a receipt interrupted after removal (separate cleanup: ${separateCleanup})`, async (t) => {
-    const f = await fixture();
-    legacy(f.source);
-    if (separateCleanup) assert.equal((await migrate(f)).sourceRemoved, false);
-    const unlink = fs.unlink;
-    const failure = t.mock.method(fs, "unlink", async (path: PathLike) => {
-      await unlink(path);
-      if (String(path) === f.source)
-        throw new Error("interrupted after removal");
-    });
-    try {
-      await assert.rejects(
-        migrate({ ...f, removeSource: true }),
-        /interrupted after removal/,
-      );
-      await assert.rejects(fs.stat(f.source));
-      failure.mock.restore();
-      const receipt = await migrate(f);
-      assert.equal(receipt.status, "completed");
-      assert.equal(receipt.sourceRemoved, true);
-      assert.equal(
-        (await migrate({ ...f, removeSource: true })).status,
-        "completed",
-      );
-    } finally {
-      failure.mock.restore();
-      await fs.rm(f.dir, { recursive: true, force: true });
-    }
-  });
-}
-
-test("a destination changed after publication cannot authorize source deletion", async (t) => {
+test("publication detects a changed destination and retains the original", async (t) => {
   const f = await fixture();
   legacy(f.source);
   const original = await hashFile(f.source),
@@ -168,10 +123,7 @@ test("a destination changed after publication cannot authorize source deletion",
     },
   );
   try {
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /destination changed/i,
-    );
+    await assert.rejects(migrate(f), /destination changed/i);
     assert.equal(await hashFile(f.source), original);
     await fs.stat(f.target);
     const report = JSON.parse(
@@ -184,7 +136,7 @@ test("a destination changed after publication cannot authorize source deletion",
   }
 });
 
-test("a replaced publication inode cannot authorize source cleanup even with identical bytes", async (t) => {
+test("publication detects a replaced inode even with identical bytes", async (t) => {
   const f = await fixture();
   legacy(f.source);
   const original = await hashFile(f.source),
@@ -202,10 +154,7 @@ test("a replaced publication inode cannot authorize source cleanup even with ide
     },
   );
   try {
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /destination changed/i,
-    );
+    await assert.rejects(migrate(f), /destination changed/i);
     assert.equal(await hashFile(f.source), original);
   } finally {
     failure.mock.restore();
@@ -280,17 +229,14 @@ test("interruption immediately after publication retains a durable receipt for r
     },
   );
   try {
-    await assert.rejects(migrate({ ...f, removeSource: true }), /interruption/);
+    await assert.rejects(migrate(f), /interruption/);
     const report = JSON.parse(
       await fs.readFile(f.target + ".migration.json", "utf8"),
     );
     assert.equal(report.status, "prepared");
     await fs.stat(f.source);
     failure.mock.restore();
-    assert.equal(
-      (await migrate({ ...f, removeSource: true })).status,
-      "completed",
-    );
+    assert.equal((await migrate(f)).status, "completed");
   } finally {
     failure.mock.restore();
     await fs.rm(f.dir, { recursive: true, force: true });
@@ -303,7 +249,7 @@ test("unrecognized input, pending replacements and unrelated destinations never 
     let db = new DatabaseSync(f.source);
     db.exec("CREATE TABLE unrelated(n INTEGER)");
     db.close();
-    await assert.rejects(migrate({ ...f, removeSource: true }), /Unrecognized/);
+    await assert.rejects(migrate(f), /Unrecognized/);
     await fs.stat(f.source);
     await fs.rm(f.source);
     legacy(f.source);
@@ -312,10 +258,7 @@ test("unrecognized input, pending replacements and unrelated destinations never 
       "CREATE TABLE archive_commit_intents(path TEXT);INSERT INTO archive_commit_intents VALUES ('Book.cbz')",
     );
     db.close();
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /pending archive replacements/,
-    );
+    await assert.rejects(migrate(f), /pending archive replacements/);
     await fs.stat(f.source);
     db = new DatabaseSync(f.source);
     db.exec("DROP TABLE archive_commit_intents");
@@ -324,7 +267,7 @@ test("unrecognized input, pending replacements and unrelated destinations never 
     db.exec("CREATE TABLE unrelated(n INTEGER)");
     db.close();
     const before = await hashFile(f.target);
-    await assert.rejects(migrate({ ...f, removeSource: true }), /unrelated/);
+    await assert.rejects(migrate(f), /unrelated/);
     assert.equal(await hashFile(f.target), before);
     await fs.stat(f.source);
   } finally {
@@ -358,9 +301,9 @@ test("migration snapshots committed WAL data left by an interrupted writer", asy
     const kept = await migrate(f);
     assert.equal(kept.sourceRemoved, false);
     assert.equal(kept.counts.archives, 2);
-    const report = await migrate({ ...f, removeSource: true });
-    assert.equal(report.counts.archives, 2);
-    await assert.rejects(fs.stat(f.source));
+    await fs.stat(f.source);
+    await fs.stat(f.source + "-wal");
+    await fs.stat(f.source + "-shm");
     const target = new DatabaseSync(f.target, { readOnly: true });
     assert.equal(
       target.prepare("SELECT count(*) AS n FROM archives").get()!["n"],
@@ -493,7 +436,7 @@ test("unrelated, malformed, ambiguous and unsupported schemas never publish or r
         db.close();
       }
       const before = await hashFile(f.source);
-      for (const flags of [{ dryRun: true }, {}, { removeSource: true }]) {
+      for (const flags of [{ dryRun: true }, {}]) {
         await assert.rejects(
           migrate({ ...f, ...flags }),
           /Unrecognized|Unsupported/,
@@ -507,15 +450,19 @@ test("unrelated, malformed, ambiguous and unsupported schemas never publish or r
   }
 });
 
-test("source removal is incompatible with a dry run", async () => {
+test("the CLI and programmatic importer both reject source removal", async () => {
   const f = await fixture();
   try {
     legacy(f.source);
     const before = await hashFile(f.source);
     await assert.rejects(
-      migrate({ ...f, dryRun: true, removeSource: true }),
-      /cannot be combined/,
+      migrationMain([f.source, "--remove-source"]),
+      /--remove-source/,
     );
+    for (const dryRun of [true, false]) {
+      const flags = { ...f, dryRun, removeSource: true };
+      await assert.rejects(migrate(flags), /removal is unsupported/);
+    }
     assert.equal(await hashFile(f.source), before);
     await assert.rejects(fs.stat(f.target), { code: "ENOENT" });
   } finally {
@@ -697,7 +644,7 @@ test("a visible target after an interrupted link requires durable file and ances
   );
   const open = fs.open;
   try {
-    const options = { ...f, removeSource: true };
+    const options = f;
     await assert.rejects(
       migrate(options),
       /interrupted immediately after link/,
@@ -729,8 +676,8 @@ test("a visible target after an interrupted link requires durable file and ances
     }
     fs.open = open;
     syncBuiltinESMExports();
-    assert.equal((await migrate(options)).sourceRemoved, true);
-    await assert.rejects(fs.stat(f.source), { code: "ENOENT" });
+    assert.equal((await migrate(options)).sourceRemoved, false);
+    assert.equal(await hashFile(f.source), before);
   } finally {
     failure.mock.restore();
     fs.open = open;
@@ -739,7 +686,7 @@ test("a visible target after an interrupted link requires durable file and ances
   }
 });
 
-test("a different database substituted immediately after opening cannot authorize cleanup", async () => {
+test("a different database substituted immediately after opening cannot authorize migration", async () => {
   const f = await fixture();
   legacy(f.source);
   const original = await hashFile(f.source);
@@ -757,10 +704,7 @@ test("a different database substituted immediately after opening cannot authoriz
       return lstat(...args);
     }) as typeof fs.lstat;
     syncBuiltinESMExports();
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /Source changed while opening/,
-    );
+    await assert.rejects(migrate(f), /Source changed while opening/);
     assert.equal(replaced, true);
     assert.equal((await fs.stat(f.source, { bigint: true })).ino, expected);
     assert.equal(await hashFile(f.source), original);
@@ -787,14 +731,56 @@ test("closing a rejected snapshot preserves replacement WAL and SHM files", asyn
         await fs.writeFile(f.source + suffix, replacement);
       }
     });
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /Source changed during migration/,
-    );
+    await assert.rejects(migrate(f), /Source changed during migration/);
     assert.equal(await hashFile(f.source), before);
     for (const suffix of ["-wal", "-shm"])
       assert.equal(await fs.readFile(f.source + suffix, "utf8"), replacement);
   } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a WAL commit between snapshot pinning and sidecar sampling prevents publication", async () => {
+  const f = await fixture();
+  legacy(f.source);
+  const writer = new DatabaseSync(f.source);
+  writer.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE converted_archives SET status='processed2'",
+  );
+  const lstat = fs.lstat;
+  let committed = false;
+  try {
+    fs.lstat = (async (...args: Parameters<typeof fs.lstat>) => {
+      if (!committed && String(args[0]) === f.source + "-wal") {
+        writer.exec(
+          "INSERT INTO converted_archives(path,status) VALUES('late.cbz','processed')",
+        );
+        writer.close();
+        committed = true;
+      }
+      return lstat(...args);
+    }) as typeof fs.lstat;
+    syncBuiltinESMExports();
+    await assert.rejects(migrate(f), /Source changed during migration/);
+    assert.ok(committed);
+    await assert.rejects(fs.stat(f.target), { code: "ENOENT" });
+    const original = new DatabaseSync(f.source, { readOnly: true });
+    try {
+      assert.equal(
+        original.prepare("SELECT count(*) AS n FROM converted_archives").get()
+          ?.n,
+        2,
+      );
+    } finally {
+      original.close();
+    }
+    const retry = await migrate(f);
+    assert.equal(retry.counts.archives, 2);
+    assert.equal(retry.sourceRemoved, false);
+  } finally {
+    fs.lstat = lstat;
+    syncBuiltinESMExports();
+    if (writer.isOpen) writer.close();
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });

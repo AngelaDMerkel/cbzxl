@@ -9,8 +9,9 @@ omitted. For the default Rust v5 setup, follow the [named volume upgrade](#upgra
 Stop both applications and make a restorable backup before migrating. Include
 existing WAL and SHM sidecar files in the configuration mount. The destination
 directory must be writable. SQLite may also need to write lock sidecars in the
-source directory. The default migration opens the source database read-only
-and retains it.
+source directory. The migrator opens the old database read-only and retains it
+and its sidecars. Keep SQLite on local storage with reliable file locking,
+even when the library receives uploads over SMB.
 
 ## Import from a local configuration directory
 
@@ -52,34 +53,30 @@ Remove `--dry-run` to perform the migration. The source and target must be
 different files. A dry run imports into a temporary database and validates it,
 but does not publish the target or remove the source.
 
-## Verification and optional cleanup
+## Verification and rollback
 
-On success, the migrator writes `cbzxl.sqlite3.migration.json` alongside the
-new database. The default receipt has `sourceRemoved: false`. Keep the old
-database for rollback.
+The migrator compares two snapshots from separate SQLite read transactions
+and checks the identities of the database and sidecars. Keep the source
+offline throughout the import. Pause sync clients and backup jobs that can
+replace files. If the source changes, stop the writer and inspect both
+databases before retrying.
 
-If you explicitly want to delete the old database, verify your independent
-backup and add `--remove-source` to the import command. You can also rerun the
-same import with this flag before starting the app. The source and directory
-must be writable for removal. Keep both apps stopped and ensure exclusive
-filesystem access for the entire command, including pausing sync clients and
-backup software that can replace database files. The migrator verifies both
-databases and the receipt, acquires an exclusive SQLite lock for cleanup and
-rechecks file identities. SQLite locks cannot prevent external renames.
-Do not combine `--remove-source` with `--dry-run`.
+A successful import writes `cbzxl.sqlite3.migration.json` alongside the new
+database. Check the source format, digests, row counts, omitted tables,
+warnings, `completed` status and `sourceRemoved: false`. Failed imports write
+a separate report when the destination directory is writable.
 
-The report contains the source format and digest, copied counts, omitted
-categories, warnings, destination digest, and cleanup status. Failed attempts
-write a separate report when the destination directory is writable. A failure
-before publication leaves the source in place. If source removal fails, the
-verified destination remains available. Retry with the same explicit cleanup flag.
+The migrator never deletes the original database. The former
+`--remove-source` option is rejected. Keep the entire old configuration and
+library together until the upgrade and a restore rehearsal have succeeded.
+Only then consider retiring the working copies manually, with both applications
+stopped and an independent verified backup retained.
 
-Run the same command again after resolving an interrupted migration. Its
-receipt prevents duplicate imports and permits safe completion of source
-cleanup. A changed destination, changed source, or unrelated existing database
-is refused rather than overwritten or merged. SQLite lock sidecars are
-application-owned. Do not remove them while an application or migration is
-running.
+Rerun the same command after an interrupted publication. The receipt
+prevents duplicate imports. Changed destinations or source data and unrelated
+existing databases are refused. The migrator can also finish a receipt from
+an older version that had already removed its source. Never remove SQLite
+sidecars while an application or migration is running.
 
 ## Library paths and history
 

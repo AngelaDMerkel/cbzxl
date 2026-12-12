@@ -32,7 +32,6 @@ export interface MigrationOptions {
   target: string;
   sourceRoot: string;
   dryRun?: boolean;
-  removeSource?: boolean;
   maps?: Record<string, string>;
 }
 export interface MigrationReport {
@@ -83,8 +82,8 @@ function tableNames(db: DatabaseSync): Set<string> {
   );
 }
 // Check the signatures of the released formats before importing any history.
-// An empty table still needs a compatible schema. A mixed database must never
-// qualify for removal even if the recognized tables contain valid rows.
+// Empty tables still need compatible schemas. Reject mixed databases even
+// when the recognized tables happen to contain valid rows.
 function detect(
   db: DatabaseSync,
   tables: Set<string>,
@@ -620,7 +619,7 @@ async function companions(source: string): Promise<Map<string, Identity>> {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  // Sample the main database last, immediately before the caller's decision.
+  // Sample the main database last.
   result.set(source, await identity(source));
   return result;
 }
@@ -651,7 +650,9 @@ async function verifySource(source: string, before: Map<string, Identity>) {
       return !after || !sameSourceFile(source, path, stamp, after);
     })
   )
-    throw new Error("Source changed during migration; cleanup refused");
+    throw new Error(
+      "Source changed during migration. Retry with the database offline.",
+    );
 }
 
 // Native startup resolves library symlinks. The migration container may have
@@ -669,8 +670,10 @@ async function libraryRoot(path: string): Promise<string> {
 export async function migrate(
   options: MigrationOptions,
 ): Promise<MigrationReport> {
-  if (options.dryRun && options.removeSource)
-    throw new Error("--dry-run and --remove-source cannot be combined");
+  if ("removeSource" in options || "remove-source" in options)
+    throw new Error(
+      "Source removal is unsupported. Keep the old database for rollback.",
+    );
   const maps = Object.fromEntries(
     await Promise.all(
       Object.entries(options.maps ?? {}).map(
@@ -730,9 +733,7 @@ export async function migrate(
           }
           if (receipt.status !== "completed") {
             if (receipt.targetDigest !== (await hashFile(targetPath)))
-              throw new Error(
-                "Destination changed before migration cleanup completed",
-              );
+              throw new Error("Destination changed before migration completed");
             if (options.dryRun)
               return { ...receipt, status: "dry_run", sourceRemoved: true };
             receipt.status = "completed";
@@ -806,6 +807,19 @@ export async function migrate(
       );
     const snapshot = resolve(workspace, "source.sqlite3");
     await backup(source, snapshot);
+    // A WAL commit can land after SQLite pinned the snapshot but before
+    // the first sidecar sample. Compare a fresh read transaction's logical
+    // backup before accepting the snapshot, even during a dry run.
+    source.exec("ROLLBACK; BEGIN; SELECT count(*) FROM sqlite_master");
+    const confirmation = resolve(workspace, "confirmation.sqlite3");
+    await backup(source, confirmation);
+    report.sourceDigest = await hashFile(snapshot);
+    if (report.sourceDigest !== (await hashFile(confirmation)))
+      throw new Error(
+        "Source changed during migration. Retry with the database offline.",
+      );
+    await verifySource(sourcePath, protectedFiles);
+    await rm(confirmation);
     const snapshotDb = new DatabaseSync(snapshot, {
       readOnly: true,
       readBigInts: true,
@@ -815,7 +829,6 @@ export async function migrate(
       if (integrity.length !== 1 || Object.values(integrity[0]!)[0] !== "ok")
         throw new Error("Source database failed integrity verification");
       const tables = tableNames(snapshotDb);
-      report.sourceDigest = await hashFile(snapshot);
       for (const pending of ["archive_commit_intents", "commit_intents"])
         if (
           tables.has(pending) &&
@@ -831,6 +844,7 @@ export async function migrate(
       const kind = detect(snapshotDb, tables, report);
       report.sourceKind = kind;
       let destinationIdentity: Identity;
+      let receiptIdentity: Identity;
       if (await exists(targetPath)) {
         destinationIdentity = await identity(targetPath);
         const existing = new DatabaseSync(targetPath, {
@@ -854,6 +868,7 @@ export async function migrate(
             throw new Error(
               "Destination already exists; histories will not be merged",
             );
+          receiptIdentity = await identity(reportPath);
           const receipt = JSON.parse(
             await readFile(reportPath, "utf8"),
           ) as MigrationReport;
@@ -868,7 +883,7 @@ export async function migrate(
             json(receipt.mappings) !== json(mappings)
           )
             throw new Error(
-              "Destination, mapping, or migration receipt changed; source cleanup refused",
+              "Destination, mapping, or migration receipt changed. Migration refused.",
             );
           Object.assign(report, receipt);
         } finally {
@@ -899,6 +914,7 @@ export async function migrate(
           report.finishedAt = now();
           return report;
         }
+        await verifySource(sourcePath, protectedFiles);
         await syncFile(staging);
         report.targetDigest = await hashFile(staging);
         if (await exists(reportPath)) {
@@ -912,6 +928,7 @@ export async function migrate(
         }
         report.status = "prepared";
         await atomicJson(reportPath, report);
+        receiptIdentity = await identity(reportPath);
         destinationIdentity = await identity(staging);
         await fs.link(staging, targetPath);
       }
@@ -919,26 +936,12 @@ export async function migrate(
         return { ...report, status: "dry_run", sourceRemoved: false };
       }
       await syncPublication(sourcePath, targetPath);
-      // A separate cleanup request can follow a completed retaining import.
-      // Restore the durable checkpoint before unlinking so a crash between
-      // removal and the final receipt can still be recovered.
-      if (
-        report.status === "prepared" ||
-        (options.removeSource && report.status === "completed")
-      ) {
-        report.status = "published";
-        report.sourceRemoved = false;
-        delete report.finishedAt;
-        await atomicJson(reportPath, report);
-      }
       const publishedIdentity = await identity(targetPath);
       if (
         publishedIdentity.dev !== destinationIdentity.dev ||
         publishedIdentity.ino !== destinationIdentity.ino
       )
-        throw new Error(
-          "Published destination changed; source cleanup refused",
-        );
+        throw new Error("Published destination changed. Migration refused.");
       target = new DatabaseSync(targetPath, { readOnly: true, timeout: 5000 });
       target.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT");
       verifyDatabase(target);
@@ -948,44 +951,15 @@ export async function migrate(
           .get(report.sourceDigest) ||
         (await hashFile(targetPath)) !== report.targetDigest
       )
-        throw new Error(
-          "Published destination changed; source cleanup refused",
-        );
+        throw new Error("Published destination changed. Migration refused.");
       await verifySource(sourcePath, protectedFiles);
       if (!sameIdentity(publishedIdentity, await identity(targetPath)))
+        throw new Error("Published destination changed. Migration refused.");
+      if (!sameIdentity(receiptIdentity, await identity(reportPath)))
         throw new Error(
-          "Published destination changed; source cleanup refused",
+          "Migration receipt changed. Retaining the existing file.",
         );
-      if (!options.removeSource) {
-        report.status = "completed";
-        report.sourceRemoved = false;
-        report.finishedAt = now();
-        await atomicJson(reportPath, report);
-        return report;
-      }
-      // Acquire a write lock only for the offline cleanup window. Check
-      // again after the lock transition in case a writer intervened.
-      source.close();
-      source = undefined;
-      source = new DatabaseSync(sourcePath, { timeout: 5000 });
-      source.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT");
-      await verifySource(sourcePath, protectedFiles);
-      if (!sameIdentity(publishedIdentity, await identity(targetPath)))
-        throw new Error(
-          "Published destination changed; source cleanup refused",
-        );
-      await fs.unlink(sourcePath);
-      report.sourceRemoved = true;
-      source.close();
-      source = undefined;
-      for (const path of [sourcePath + "-wal", sourcePath + "-shm"]) {
-        const before = protectedFiles.get(path);
-        if (!before || !(await exists(path))) continue;
-        if (await exists(sourcePath)) break;
-        if (sameSourceFile(sourcePath, path, before, await identity(path)))
-          await fs.unlink(path);
-      }
-      await syncDirectory(dirname(sourcePath));
+      report.sourceRemoved = false;
       report.status = "completed";
       report.finishedAt = now();
       await atomicJson(reportPath, report);

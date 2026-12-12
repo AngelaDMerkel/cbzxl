@@ -42,18 +42,17 @@ function run(...args: string[]) {
   );
 }
 try {
+  const original = await readFile(source);
   assert.equal(run("--dry-run").status, "dry_run");
   await stat(source);
   assert.equal(run().status, "completed");
   await stat(source);
   assert.equal(run().sourceRemoved, false);
-  assert.equal(run("--remove-source").sourceRemoved, true);
-  await assert.rejects(stat(source));
+  assert.deepEqual(await readFile(source), original);
   const report = JSON.parse(
     await readFile(join(directory, "new.db.migration.json"), "utf8"),
   );
-  assert.equal(report.sourceRemoved, true);
-  assert.equal(run().sourceRemoved, true);
+  assert.equal(report.sourceRemoved, false);
   const target = new DatabaseSync(join(directory, "new.db"), {
     readOnly: true,
   });
@@ -71,7 +70,7 @@ try {
     "",
   );
   console.log(
-    "Migration container: dry run, source preservation, explicit source cleanup, repeat run and automatic removal passed.",
+    "Migration container: dry run, source preservation, repeat import and automatic container removal passed.",
   );
 } finally {
   try {

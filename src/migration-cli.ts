@@ -11,7 +11,6 @@ export async function migrationMain(
     allowPositionals: true,
     options: {
       "dry-run": { type: "boolean" },
-      "remove-source": { type: "boolean" },
       target: { type: "string" },
       "source-root": { type: "string" },
       map: { type: "string", multiple: true },
@@ -19,7 +18,7 @@ export async function migrationMain(
   });
   if (positionals.length !== 1)
     throw new Error(
-      "Usage: migrate SOURCE [--dry-run | --remove-source] [--target PATH] [--source-root PATH] [--map OLD_ROOT=NEW_ROOT]",
+      "Usage: migrate SOURCE [--dry-run] [--target PATH] [--source-root PATH] [--map OLD_ROOT=NEW_ROOT]",
     );
   const config = configFromEnv();
   const maps: Record<string, string> = {};
@@ -35,7 +34,6 @@ export async function migrationMain(
     sourceRoot: values["source-root"] ?? config.source,
     maps,
     dryRun: values["dry-run"] ?? false,
-    removeSource: values["remove-source"] ?? false,
   });
   console.log(JSON.stringify(report, null, 2));
 }
