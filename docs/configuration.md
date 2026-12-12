@@ -89,10 +89,16 @@ Reviewing an issue leaves lossy protection in place.
 
 ## Moving an existing library
 
-Each queued job belongs to a particular library and source root. A startup
-with an unknown `SOURCE_DIR` stops to prevent work on the wrong files. When
-several imported libraries share a database, the one matching `SOURCE_DIR`
-is active. For an unrelated collection use its own database.
+Each queued job records the source path, device and directory inode. If
+a different directory appears at the same path, the worker marks those
+jobs interrupted before scanning. This can also happen after a genuine
+remount. Check the mounted library and submit a fresh run explicitly.
+When an upgrade finds an older queued job without a recorded directory
+identity, it marks the job interrupted and preserves its settings in history.
+
+Startup with an unknown `SOURCE_DIR` stops to prevent work on the wrong
+files. When several imported libraries share a database, the one matching
+`SOURCE_DIR` is active. Use a separate database for an unrelated collection.
 
 To move the same library, finish or cancel all work and resolve any transfers
 at the original location first. Stop the app, back up the library and

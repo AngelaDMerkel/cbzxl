@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -14,7 +15,8 @@ import { Worker } from "../src/worker.ts";
 // Direct dispatch makes the race deterministic without opening a socket.
 function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   const db = openDatabase(":memory:");
-  const config = configFromEnv({ ...env, SOURCE_DIR: "/synthetic-library" });
+  const source = mkdtempSync(join(tmpdir(), "cbzxl-http-source-"));
+  const config = configFromEnv({ ...env, SOURCE_DIR: source });
   const library = activeLibrary(db, config.source);
   const worker = new Worker(db, config, {
     encoder: "unused", decoder: "unused", imagemagick: "unused",
@@ -22,6 +24,7 @@ function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   t.after(async () => {
     await worker.close();
     db.close();
+    await rm(source, { recursive: true, force: true });
   });
   const wake = t.mock.method(worker, "wake", () => {});
   const handler = applicationServer(db, config, worker).listeners("request")[0]!;

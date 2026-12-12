@@ -69,6 +69,17 @@ export function openDatabase(path: string): DatabaseSync {
           WHERE status='queued' AND source<>'import';
       `);
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name='library_identity'").get())
+      db.exec("ALTER TABLE runs ADD COLUMN library_identity TEXT");
+    // A path alone cannot tell us which volume the operator selected. Never
+    // bless the currently mounted directory on behalf of a pre-upgrade run.
+    db.prepare(`
+      UPDATE runs SET status='interrupted',finished_at=?,error=?
+      WHERE status='queued' AND library_identity IS NULL
+    `).run(
+      now(),
+      "No source directory identity was recorded. Verify the mounted library and submit a new run.",
+    );
     db.exec(`
       CREATE INDEX IF NOT EXISTS archive_history_path ON archives(library_id,path);
       CREATE INDEX IF NOT EXISTS results_history_path ON results(path,run_id);

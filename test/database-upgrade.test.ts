@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { openDatabase, verifyDatabase } from "../src/database.ts";
 
-test("upgrade binds pending native work to its stored source and indexes history", async (t) => {
+test("upgrade interrupts unverifiable work, retains the prior root and indexes history", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "cbzxl-upgrade-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "app.sqlite3");
@@ -15,9 +15,10 @@ test("upgrade binds pending native work to its stored source and indexes history
   old.exec(schema);
   old.exec(`
     ALTER TABLE runs DROP COLUMN library_root;
+    ALTER TABLE runs DROP COLUMN library_identity;
     INSERT INTO libraries(id,name,root_path) VALUES('books','Books','/original');
     INSERT INTO runs(id,library_id,source,status,policy_json,queued_at)
-      VALUES('pending','books','manual','queued','{}',''),
+      VALUES('pending','books','manual','queued','{"mode":"lossy"}',''),
             ('old','books','import','interrupted','{}','');
   `);
   old.close();
@@ -26,6 +27,11 @@ test("upgrade binds pending native work to its stored source and indexes history
     try {
       verifyDatabase(db);
       assert.equal(db.prepare("SELECT root_path FROM libraries").get()!.root_path, root);
+      const pending = db.prepare("SELECT * FROM runs WHERE id='pending'").get()!;
+      assert.equal(pending.status, "interrupted");
+      assert.equal(pending.library_identity, null);
+      assert.equal(pending.started_at, null);
+      assert.match(String(pending.error), /source directory identity/);
       const roots = db.prepare("SELECT library_root FROM runs ORDER BY id").all();
       assert.deepEqual(roots.map((row) => row.library_root), [null, "/original"]);
       for (const [table, index] of [

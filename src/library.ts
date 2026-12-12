@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
@@ -35,6 +35,7 @@ export interface Run {
   id: string;
   library_id: string;
   library_root: string | null;
+  library_identity: string | null;
   status: string;
   policy_json: string;
   scope: string;
@@ -292,6 +293,15 @@ export function recordOutcome(
       outcome.error,
     );
 }
+// Directory mtime and ctime change whenever a book is added or replaced.
+// Use the device and inode as strings so wide filesystem IDs stay exact.
+function directoryIdentity(root: string): string {
+  const stat = lstatSync(root, { bigint: true });
+  if (!stat.isDirectory() || realpathSync.native(root) !== root)
+    throw new Error("The source directory is unavailable or has moved");
+  return stat.dev + ":" + stat.ino;
+}
+
 export function enqueue(
   db: DatabaseSync,
   library: Library,
@@ -319,24 +329,39 @@ export function enqueue(
   if (queued >= 20) throw new Error("The job queue is full");
   const id = randomUUID();
   db.prepare(
-    "INSERT INTO runs(id,library_id,library_root,source,status,policy_json,scope,archive_id,queued_at) VALUES (?,?,?,'manual','queued',?,?,?,?)",
-  ).run(id, library.id, library.root_path, json(policy), scope, path, now());
+    `INSERT INTO runs(id,library_id,library_root,library_identity,source,status,
+      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,'manual','queued',?,?,?,?)`,
+  ).run(
+    id, library.id, library.root_path, directoryIdentity(library.root_path),
+    json(policy), scope, path, now(),
+  );
   return id;
 }
 export function nextRun(db: DatabaseSync, root: string): Run | undefined {
   return transaction(db, () => {
-    const run = db
-      .prepare(
-        `SELECT r.* FROM runs r JOIN libraries l ON r.library_id=l.id
-         WHERE r.status='queued' AND l.enabled=1 AND l.root_path=?
-         ORDER BY r.queued_at,r.id LIMIT 1`,
-      )
-      .get(root) as unknown as Run | undefined;
-    if (run)
+    const pending = db.prepare(`
+      SELECT r.* FROM runs r JOIN libraries l ON r.library_id=l.id
+      WHERE r.status='queued' AND l.enabled=1 AND l.root_path=?
+      ORDER BY r.queued_at,r.id LIMIT 1
+    `);
+    while (true) {
+      const run = pending.get(root) as unknown as Run | undefined;
+      if (!run) return;
+      if (run.library_root !== root || run.library_identity !== directoryIdentity(root)) {
+        db.prepare(
+          "UPDATE runs SET status='interrupted',finished_at=?,error=? WHERE id=?",
+        ).run(
+          now(),
+          "The source directory changed. Verify the mounted library and submit a new run.",
+          run.id,
+        );
+        continue;
+      }
       db.prepare(
         "UPDATE runs SET status='running',started_at=? WHERE id=?",
       ).run(now(), run.id);
-    return run;
+      return run;
+    }
   });
 }
 export function totals(db: DatabaseSync, library: string) {
