@@ -164,7 +164,8 @@ export class Worker {
 
   private async drain(): Promise<void> {
     while (!this.closing) {
-      const run = nextRun(this.db, this.config.source);
+      const root = activeLibrary(this.db, this.config.source).root_path;
+      const run = nextRun(this.db, root);
       this.unavailable = false;
       if (!run) return;
       this.abort = new AbortController();
