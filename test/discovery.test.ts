@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { writeArchive } from "../src/archive.ts";
+import {
+  configFromEnv,
+  parsePolicy,
+  prepareDirectories,
+} from "../src/config.ts";
+import { openDatabase } from "../src/database.ts";
+import { activeLibrary, enqueue, totals } from "../src/library.ts";
+import { Worker } from "../src/worker.ts";
+
+async function fixture(t: TestContext) {
+  const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-audit-ops-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await fs.mkdir(source);
+  const config = await prepareDirectories(
+    configFromEnv({
+      SOURCE_DIR: source,
+      CONVERTED_DIR: join(root, "converted"),
+      SCRATCH_DIR: join(root, "scratch"),
+      DB_PATH: join(root, "db"),
+      ARCHIVE_STABLE_SECONDS: "0",
+    }),
+  );
+  const db = openDatabase(config.database);
+  const library = activeLibrary(db, source);
+  const tools = { encoder: "unused", decoder: "unused", imagemagick: "unused" };
+  let worker = new Worker(db, config, tools);
+  t.after(async () => {
+    await worker.close();
+    db.close();
+  });
+  await worker.initialize();
+  async function run() {
+    const id = enqueue(db, library, parsePolicy({}), "all");
+    worker.wake();
+    await worker.idle();
+    return db.prepare("SELECT * FROM runs WHERE id=?").get(id)!;
+  }
+  async function disableConverted() {
+    await worker.close();
+    config.converted = undefined;
+    worker = new Worker(db, config, tools);
+    await worker.initialize();
+  }
+  return { db, library, config, run, worker, disableConverted };
+}
+
+test("a file changing while indexed does not stop an unrelated lossless conversion run", async (t) => {
+  const { db, config, run } = await fixture(t);
+  const a = join(config.source, "a.cbz");
+  const b = join(config.source, "b.cbz");
+  await writeArchive(a, [], "");
+  await writeArchive(b, [], "");
+  const original = fs.open;
+  let changed = false;
+  fs.open = async (...args) => {
+    if (!changed && args[0] === b) {
+      changed = true;
+      await fs.appendFile(b, "new data");
+    }
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  let result;
+  try {
+    result = await run();
+  } finally {
+    fs.open = original;
+    syncBuiltinESMExports();
+  }
+  assert.ok(changed, "The test did not change the second file");
+  assert.ok(
+    db
+      .prepare("SELECT 1 FROM results WHERE run_id=? AND path='a.cbz'")
+      .get(result.id!),
+    "Stable archive was skipped, status " +
+      result.status +
+      ", checked " +
+      result.checked +
+      ", " +
+      result.error,
+  );
+});
+
+test("an interrupted initial scan cannot record a partial inventory as a measurement", async (t) => {
+  const { db, config, run } = await fixture(t);
+  await writeArchive(join(config.source, "a.cbz"), [], "");
+  const b = join(config.source, "b.cbz");
+  await writeArchive(b, [], "");
+  const original = fs.open;
+  fs.open = async (...args) => {
+    if (args[0] === b)
+      throw Object.assign(new Error("Unreadable synthetic file"), {
+        code: "EIO",
+      });
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  let result;
+  try {
+    result = await run();
+  } finally {
+    fs.open = original;
+    syncBuiltinESMExports();
+  }
+  assert.notEqual(result.status, "succeeded");
+  assert.deepEqual(
+    db
+      .prepare("SELECT archive_count FROM snapshots WHERE archive_count=1")
+      .all(),
+    [],
+    "Both files still exist, but only one was counted",
+  );
+});
+
+test("turning off converted storage does not leave an unreachable file in current inventory", async (t) => {
+  const { db, library, config, run, disableConverted } = await fixture(t);
+  await writeArchive(join(config.converted!, "converted.cbz"), [], "");
+  assert.equal((await run()).status, "succeeded");
+  assert.equal(totals(db, library.id).archives, 1);
+  await disableConverted();
+  assert.equal((await run()).status, "succeeded");
+  assert.equal(totals(db, library.id).archives, 0);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM results").get()!.n,
+    1,
+    "Past conversion and inventory history should remain available",
+  );
+});
+
+test("oversized files are deferred without hashing and block lossy runs", async (t) => {
+  const { db, config, run, library, worker } = await fixture(t);
+  const name = join(config.source, "too-big.cbz");
+  await fs.writeFile(name, "larger than a byte");
+  config.maxArchiveBytes = 1;
+  const original = fs.open;
+  let opened = false;
+  fs.open = async (...args) => {
+    if (args[0] === name) opened = true;
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run()).status, "partial");
+    const id = enqueue(db, library, parsePolicy({ mode: "lossy" }), "all");
+    worker.wake();
+    await worker.idle();
+    assert.equal(
+      db.prepare("SELECT status FROM runs WHERE id=?").get(id)?.status,
+      "interrupted",
+    );
+    assert.equal(
+      db.prepare("SELECT kind FROM issues").get()?.kind,
+      "resource_limit",
+    );
+    assert.equal(opened, false);
+  } finally {
+    fs.open = original;
+    syncBuiltinESMExports();
+  }
+});

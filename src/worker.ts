@@ -7,7 +7,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ArchiveError,
@@ -83,6 +83,14 @@ export class Worker {
       )
       .run(now());
     await recoverTransfers(this.db, this.config);
+    if (!this.config.converted)
+      this.db
+        .prepare(
+          `UPDATE archives SET status='offline', updated_at=?
+        WHERE location='converted' AND status NOT IN ('missing','offline')
+        AND library_id IN (SELECT id FROM libraries WHERE root_path=?)`,
+        )
+        .run(now(), this.config.source);
     // Earlier v6 builds cached file identities without checking renamed
     // imports. Force one fresh fingerprint pass for those libraries.
     transaction(this.db, () => {
@@ -189,11 +197,6 @@ export class Worker {
           .run(cancelled ? "cancelled" : "interrupted", now(), message, run.id);
         if (!cancelled) this.error = message;
       } finally {
-        try {
-          snapshot(this.db, run.library_id);
-        } catch (error) {
-          console.error("Snapshot failed: " + String(error));
-        }
         this.current = null;
         this.abort = null;
       }
@@ -224,7 +227,7 @@ export class Worker {
           if (entry.isDirectory()) await walk(path);
           else if (entry.isFile() && /\.cbz$/i.test(entry.name))
             found.push({
-              path: relative(root, path).replaceAll("\\", "/"),
+              path: relative(root, path).split(sep).join("/"),
               location,
               absolute: path,
             });
@@ -246,10 +249,12 @@ export class Worker {
     const root =
       file.location === "source" ? this.config.source : this.config.converted!;
     const path = await safePath(root, file.path);
-    const stamp = await identity(path),
-      stored = archiveAt(this.db, library.id, file.location, file.path);
+    const stamp = await identity(path);
+    this.checkSize(stamp.size);
+    const stored = archiveAt(this.db, library.id, file.location, file.path);
     if (
       stored?.identity_json &&
+      stored.status !== "offline" &&
       sameIdentity(JSON.parse(stored.identity_json), stamp)
     )
       return { archive: stored, changed: false };
@@ -266,7 +271,9 @@ export class Worker {
     if (
       stored &&
       (stored.fingerprint === fingerprint ||
-        (!stored.fingerprint && stored.size === stamp.size))
+        (!stored.fingerprint &&
+          (stored.size === stamp.size ||
+            (stored.size === null && stored.status === "deferred"))))
     ) {
       this.db
         .prepare(
@@ -284,7 +291,7 @@ export class Worker {
         );
       return {
         archive: archiveById(this.db, stored.id)!,
-        changed: !stored.format_counts,
+        changed: stored.status === "offline" || !stored.format_counts,
       };
     }
     const inherited = inheritedProtection(
@@ -327,6 +334,80 @@ export class Worker {
     return { archive: archiveById(this.db, id)!, changed: true };
   }
 
+  private checkSize(bytes: number) {
+    if (bytes > this.config.maxArchiveBytes)
+      throw new ArchiveError(
+        "resource",
+        "Archive exceeds the configured size limit",
+      );
+  }
+
+  // Avoid adopting a new identity or erasing previously recorded protection
+  // when an input disappears or changes between enumeration and opening it.
+  private defer(
+    run: Run,
+    file: Pick<Discovered, "path" | "location">,
+    error: unknown,
+  ) {
+    const existing = archiveAt(
+      this.db,
+      run.library_id,
+      file.location,
+      file.path,
+    );
+    const id = existing?.id ?? randomUUID();
+    transaction(this.db, () => {
+      if (!existing) {
+        const inherited = inheritedProtection(
+          this.db,
+          run.library_id,
+          file.path,
+          "",
+        );
+        this.db
+          .prepare(
+            `INSERT INTO archives
+          (id,library_id,path,location,status,lossy_state,created_at,updated_at)
+          VALUES (?,?,?,?,'deferred',?,?,?)`,
+          )
+          .run(
+            id,
+            run.library_id,
+            file.path,
+            file.location,
+            file.location === "converted" && inherited === "unprocessed"
+              ? "unknown"
+              : inherited,
+            now(),
+            now(),
+          );
+      } else {
+        this.db
+          .prepare(
+            "UPDATE archives SET status='deferred',updated_at=? WHERE id=?",
+          )
+          .run(now(), id);
+      }
+      recordOutcome(this.db, {
+        runId: run.id,
+        archiveId: id,
+        path: file.path,
+        outcome: "deferred",
+        mode: null,
+        sourceSize: existing?.size ?? 0,
+        finalSize: existing?.size ?? 0,
+        bytesSaved: 0,
+        pages: [],
+        error: error instanceof Error ? error.message : String(error),
+        kind:
+          error instanceof ArchiveError && error.kind === "resource"
+            ? "resource_limit"
+            : "source_changed",
+      });
+    });
+    return id;
+  }
+
   private async execute(run: Run, signal: AbortSignal): Promise<void> {
     const library = activeLibrary(this.db, this.config.source);
     if (
@@ -339,10 +420,32 @@ export class Worker {
     const files = await this.discover(signal),
       seen = new Set<string>();
     const candidates: Archive[] = [];
+    let deferred = 0;
     for (const file of files) {
       signal.throwIfAborted();
       if (blocked.has(file.absolute)) continue;
-      const indexed = await this.index(library, file, signal);
+      let indexed;
+      try {
+        indexed = await this.index(library, file, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        // Do not turn storage faults, bad schema or programming errors into
+        // ordinary per-file deferrals.
+        if (
+          !(error instanceof ArchiveError) &&
+          !(
+            error instanceof Error &&
+            (/^E[A-Z]+$/.test((error as NodeJS.ErrnoException).code ?? "") ||
+              /relative path|regular file|symbolic link|Archive path/.test(
+                error.message,
+              ))
+          )
+        )
+          throw error;
+        seen.add(this.defer(run, file, error));
+        deferred++;
+        continue;
+      }
       seen.add(indexed.archive.id);
       const eligible = run.archive_id
         ? indexed.archive.id === run.archive_id
@@ -378,15 +481,20 @@ export class Worker {
       }
       this.db
         .prepare("UPDATE runs SET found=? WHERE id=?")
-        .run(candidates.length, run.id);
+        .run(candidates.length + deferred, run.id);
       reconcileProtection(this.db, library.id);
     });
-    if (run.archive_id && !candidates.length)
+    const complete = !deferred && !blocked.size;
+    if (!complete && parsePolicy(JSON.parse(run.policy_json)).mode === "lossy")
+      throw new Error(
+        "Lossy conversion requires a complete scan. Resolve deferred inputs or transfer conflicts first.",
+      );
+    if (run.archive_id && !candidates.length && !seen.has(run.archive_id))
       throw new Error(
         "The selected archive is unavailable or has an unresolved transfer",
       );
-    snapshot(this.db, library.id);
-    this.current!.total = candidates.length;
+    this.current!.checked = deferred;
+    this.current!.total = candidates.length + deferred;
     for (const archive of candidates) {
       signal.throwIfAborted();
       this.current!.fraction = 0;
@@ -397,6 +505,16 @@ export class Worker {
         ],
       );
     }
+    // Interruptions and per-file delays must not become measured data points.
+    if (
+      complete &&
+      !this.db
+        .prepare(
+          "SELECT 1 FROM results WHERE run_id=? AND outcome='deferred' LIMIT 1",
+        )
+        .get(run.id)
+    )
+      snapshot(this.db, library.id);
   }
 
   private async process(
@@ -409,9 +527,17 @@ export class Worker {
       archive.location === "source"
         ? this.config.source
         : this.config.converted!;
-    const source = await safePath(root, archive.path);
-    const sourceIdentity = await identity(source);
-    const sourceHash = await hashFile(source, signal);
+    let source, sourceIdentity, sourceHash;
+    try {
+      source = await safePath(root, archive.path);
+      sourceIdentity = await identity(source);
+      this.checkSize(sourceIdentity.size);
+      sourceHash = await hashFile(source, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      this.defer(run, archive, error);
+      return;
+    }
     const outcome: Outcome = {
       runId: run.id,
       archiveId: archive.id,
@@ -442,11 +568,6 @@ export class Worker {
         throw new ArchiveError(
           "changed",
           "Archive is not yet stable; try again after it finishes changing",
-        );
-      if (sourceIdentity.size > this.config.maxArchiveBytes)
-        throw new ArchiveError(
-          "resource",
-          "Archive exceeds the configured size limit",
         );
       workspace = await mkdtemp(join(this.config.scratch, "archive-"));
       await writeFile(join(workspace, ".cbzxl-workspace"), "cbzxl-6");

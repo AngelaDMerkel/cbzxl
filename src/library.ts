@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
@@ -77,10 +78,16 @@ export interface TransferPayload {
 }
 
 export function activeLibrary(db: DatabaseSync, source: string): Library {
-  let library = db
+  // Callers normally pass the canonical root from prepareDirectories.
+  // Resolve aliases on first registration too, before persisting queued work.
+  const library = db
     .prepare("SELECT * FROM libraries WHERE root_path=?")
     .get(source) as unknown as Library | undefined;
   if (library) return library;
+  if (existsSync(source)) {
+    const canonical = realpathSync.native(source);
+    if (canonical !== source) return activeLibrary(db, canonical);
+  }
   if (db.prepare("SELECT 1 FROM libraries LIMIT 1").get())
     throw new Error(
       "SOURCE_DIR does not match a known library. Restore the original path or explicitly remap the library.",
@@ -335,7 +342,7 @@ export function nextRun(db: DatabaseSync, root: string): Run | undefined {
 export function totals(db: DatabaseSync, library: string) {
   const counts = db
     .prepare(
-      "SELECT count(*) AS archives,coalesce(sum(size),0) AS currentBytes,coalesce(sum(CASE WHEN converted_pages>0 THEN 1 ELSE 0 END),0) AS optimizedArchives,coalesce(sum(converted_pages),0) AS optimizedPages,sum(CASE WHEN format_counts IS NULL THEN 1 ELSE 0 END) AS unknownFormats FROM archives WHERE library_id=? AND location<>'quarantine' AND status<>'missing'",
+      "SELECT count(*) AS archives,coalesce(sum(size),0) AS currentBytes,coalesce(sum(CASE WHEN converted_pages>0 THEN 1 ELSE 0 END),0) AS optimizedArchives,coalesce(sum(converted_pages),0) AS optimizedPages,sum(CASE WHEN format_counts IS NULL THEN 1 ELSE 0 END) AS unknownFormats FROM archives WHERE library_id=? AND location<>'quarantine' AND status NOT IN ('missing','offline')",
     )
     .get(library)!;
   const saved = Number(
@@ -367,7 +374,7 @@ export function snapshot(db: DatabaseSync, library: string): void {
     formats: Formats = {};
   for (const row of db
     .prepare(
-      "SELECT format_counts FROM archives WHERE library_id=? AND location<>'quarantine' AND status<>'missing' AND format_counts IS NOT NULL",
+      "SELECT format_counts FROM archives WHERE library_id=? AND location<>'quarantine' AND status NOT IN ('missing','offline') AND format_counts IS NOT NULL",
     )
     .iterate(library)) {
     for (const [format, count] of Object.entries(
