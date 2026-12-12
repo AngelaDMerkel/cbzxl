@@ -82,7 +82,18 @@ export function openDatabase(path: string): DatabaseSync {
     );
     db.exec(`
       CREATE INDEX IF NOT EXISTS archive_history_path ON archives(library_id,path);
+      CREATE INDEX IF NOT EXISTS archive_protection ON archives(library_id,fingerprint,lossy_state)
+        WHERE fingerprint IS NOT NULL;
+      DROP INDEX IF EXISTS archive_fingerprint;
+      CREATE INDEX IF NOT EXISTS issue_archive ON issues(archive_id,kind,state);
+      CREATE INDEX IF NOT EXISTS issue_page ON issues(state,created_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS issue_kind_page ON issues(state,kind,created_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS transfer_archive ON transfers(archive_id);
+      CREATE INDEX IF NOT EXISTS run_finish ON runs(library_id,finished_at)
+        WHERE finished_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS results_history_path ON results(path,run_id);
+      CREATE INDEX IF NOT EXISTS results_saved ON results(run_id,bytes_saved)
+        WHERE outcome='optimized';
       CREATE TABLE IF NOT EXISTS review_events(
         id INTEGER PRIMARY KEY,
         issue_id INTEGER NOT NULL REFERENCES issues(id),
@@ -91,6 +102,24 @@ export function openDatabase(path: string): DatabaseSync {
         created_at TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS review_history ON review_events(issue_id,id);
+      CREATE TABLE IF NOT EXISTS retry_targets(
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        archive_id TEXT NOT NULL REFERENCES archives(id),
+        location TEXT NOT NULL,
+        path TEXT NOT NULL,
+        fingerprint TEXT,
+        PRIMARY KEY(run_id,archive_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS protected_fingerprints(
+        library_id TEXT NOT NULL REFERENCES libraries(id),
+        fingerprint TEXT NOT NULL,
+        lossy_state TEXT NOT NULL CHECK(lossy_state IN ('lossy','unknown')),
+        PRIMARY KEY(library_id,fingerprint)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS issue_edits AFTER UPDATE ON issues BEGIN
+        INSERT INTO meta(key,value) VALUES('issue_edits:'||NEW.kind,1)
+        ON CONFLICT(key) DO UPDATE SET value=value+1;
+      END;
     `);
     db.exec("COMMIT");
     return db;

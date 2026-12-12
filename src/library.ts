@@ -1,11 +1,12 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
 import type { Formats } from "./archive.ts";
 import type { PageResult } from "./codec.ts";
 import type { Identity } from "./files.ts";
 import { json, now, setting, setSetting, transaction } from "./database.ts";
+import { visibleIssues } from "./issues.ts";
 
 export interface Library {
   id: string;
@@ -164,16 +165,21 @@ export function inheritedProtection(
   const samePath = db
     .prepare("SELECT lossy_state FROM archives WHERE library_id=? AND path=?")
     .all(library, path);
+  // One matching lossy record takes precedence over any number of unknowns.
   const sameContent = db
     .prepare(
-      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? AND lossy_state IN ('lossy','unknown')",
+      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? " +
+        "AND lossy_state IN ('lossy','unknown') UNION ALL " +
+        "SELECT lossy_state FROM protected_fingerprints WHERE fingerprint=? AND library_id=? " +
+        "ORDER BY lossy_state LIMIT 1",
     )
-    .all(hash, library);
+    .get(hash, library, hash, library);
   if (
-    [...samePath, ...sameContent].some((row) => row["lossy_state"] === "lossy")
+    sameContent?.lossy_state === "lossy" ||
+    samePath.some((row) => row["lossy_state"] === "lossy")
   )
     return "lossy";
-  if (samePath.length || sameContent.length) return "unknown";
+  if (samePath.length || sameContent) return "unknown";
   const orphan = db
     .prepare(
       "SELECT 1 FROM results r LEFT JOIN runs j ON j.id=r.run_id WHERE r.path=? AND (j.library_id=? OR j.library_id IS NULL) LIMIT 1",
@@ -182,19 +188,33 @@ export function inheritedProtection(
   return orphan ? "unknown" : "unprocessed";
 }
 
-export function reconcileProtection(db: DatabaseSync, library: string): void {
+export function reconcileProtection(db: DatabaseSync, library: string, targets?: string[]): void {
   // Complete discovery can identify imported evidence after its duplicates.
   // Persist it before conversion changes any matching archive's fingerprint.
   const update = db.prepare(
     "UPDATE archives AS a SET lossy_state=?,updated_at=? " +
       "WHERE a.library_id=? AND a.fingerprint IS NOT NULL " +
+      (targets ? "AND a.id IN (SELECT value FROM json_each(?)) " : "") +
       "AND a.lossy_state<>'lossy' AND a.lossy_state<>? " +
-      "AND EXISTS (SELECT 1 FROM archives AS evidence " +
-      "WHERE evidence.library_id=a.library_id AND evidence.fingerprint=a.fingerprint " +
-      "AND evidence.lossy_state=?)",
+      "AND a.fingerprint IN (SELECT fingerprint FROM archives " +
+      "WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state=? " +
+      "UNION ALL SELECT fingerprint FROM protected_fingerprints WHERE library_id=? AND lossy_state=?)",
   );
+  const selection = targets ? [json(targets)] : [];
   for (const protection of ["lossy", "unknown"] as const) {
-    update.run(protection, now(), library, protection, protection);
+    update.run(protection, now(), library, ...selection, protection, library, protection, library, protection);
+  }
+  if (targets) {
+    // A targeted retry cannot discover every copy. Retain the strongest
+    // evidence for its old bytes before publication changes the fingerprint.
+    db.prepare(`
+      INSERT INTO protected_fingerprints(library_id,fingerprint,lossy_state)
+      SELECT library_id,fingerprint,lossy_state FROM archives
+      WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state IN ('lossy','unknown')
+        AND id IN (SELECT value FROM json_each(?))
+      ON CONFLICT(library_id,fingerprint) DO UPDATE SET lossy_state='lossy'
+      WHERE excluded.lossy_state='lossy'
+    `).run(library, selection[0]!);
   }
 }
 export function addIssue(
@@ -295,7 +315,7 @@ export function recordOutcome(
 }
 // Directory mtime and ctime change whenever a book is added or replaced.
 // Use the device and inode as strings so wide filesystem IDs stay exact.
-function directoryIdentity(root: string): string {
+export function directoryIdentity(root: string): string {
   const stat = lstatSync(root, { bigint: true });
   if (!stat.isDirectory() || realpathSync.native(root) !== root)
     throw new Error("The source directory is unavailable or has moved");
@@ -308,6 +328,7 @@ export function enqueue(
   policy: Policy,
   scope: string,
   path: string | null = null,
+  scheduledIdentity?: string,
 ): string {
   if (
     !db
@@ -317,7 +338,10 @@ export function enqueue(
       .get(library.id, library.root_path)
   )
     throw new Error("The library is disabled or has moved");
-  if (!["changed", "all"].includes(scope))
+  if (scope === "retry") {
+    if (!path || policy.mode !== "lossless" || scheduledIdentity !== undefined)
+      throw new Error("Batch retries require an explicit lossless selection");
+  } else if (!["changed", "all"].includes(scope))
     throw new Error("scope must be changed or all");
   const queued = Number(
     db
@@ -330,9 +354,11 @@ export function enqueue(
   const id = randomUUID();
   db.prepare(
     `INSERT INTO runs(id,library_id,library_root,library_identity,source,status,
-      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,'manual','queued',?,?,?,?)`,
+      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,?,'queued',?,?,?,?)`,
   ).run(
-    id, library.id, library.root_path, directoryIdentity(library.root_path),
+    id, library.id, library.root_path,
+    scheduledIdentity ?? directoryIdentity(library.root_path),
+    scheduledIdentity === undefined ? "manual" : "scheduled",
     json(policy), scope, path, now(),
   );
   return id;
@@ -373,14 +399,17 @@ export function totals(db: DatabaseSync, library: string) {
   const saved = Number(
     db
       .prepare(
-        "SELECT coalesce(sum(r.bytes_saved),0) AS saved FROM results r JOIN runs j ON j.id=r.run_id WHERE j.library_id=? AND j.source<>'import' AND r.outcome='optimized'",
+        `SELECT coalesce(sum(bytes_saved),0) AS saved FROM results
+         WHERE outcome='optimized' AND run_id IN (
+           SELECT id FROM runs WHERE library_id=? AND source<>'import'
+         )`,
       )
       .get(library)!["saved"],
   );
   const needs = Number(
     db
       .prepare(
-        "SELECT count(*) AS n FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE (a.library_id=? OR i.archive_id IS NULL) AND i.state='needs_review'",
+        "SELECT count(*) AS n " + visibleIssues + " AND i.state='needs_review'",
       )
       .get(library)!["n"],
   );
@@ -434,9 +463,29 @@ export function snapshot(db: DatabaseSync, library: string): void {
     formatsJson,
   );
 }
-export function settings(db: DatabaseSync, library: Library, effort: number) {
-  return { library, effort: setting<number>(db, "effort", effort) };
+export function settings(db: DatabaseSync, library: Library, defaultEffort: number) {
+  const effort = setting<number>(db, "effort", defaultEffort);
+  // Version the editable values, independent of archive and queue activity.
+  const version = createHash("sha256")
+    .update(json([library.id, library.root_path, library.name, library.enabled, effort]))
+    .digest("hex");
+  return { library, effort, version };
 }
+
+// A schedule can be checked seconds after its due time. Work that has finished
+// since then, or a library that was only just resumed, still occupied that slot.
+export function availableForSchedule(db: DatabaseSync, library: Library, due: number) {
+  if (!library.enabled || setting(db, "resumed_at:" + library.id, 0) > due) return false;
+  const slot = new Date(due).toISOString();
+  return !db.prepare(`
+    SELECT 1 FROM runs WHERE library_id=? AND status IN ('queued','running','stopping')
+    UNION ALL
+    SELECT 1 FROM runs WHERE library_id=? AND source<>'import'
+      AND queued_at<=? AND finished_at>?
+    LIMIT 1
+  `).get(library.id, library.id, slot, slot);
+}
+
 export function updateSettings(
   db: DatabaseSync,
   library: Library,
@@ -445,6 +494,8 @@ export function updateSettings(
   effort: number,
 ): void {
   transaction(db, () => {
+    if (enabled && db.prepare("SELECT 1 FROM libraries WHERE id=? AND enabled=0").get(library.id))
+      setSetting(db, "resumed_at:" + library.id, Date.now());
     db.prepare("UPDATE libraries SET name=?,enabled=? WHERE id=?").run(
       name,
       enabled ? 1 : 0,

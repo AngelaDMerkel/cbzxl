@@ -15,7 +15,12 @@ import {
 import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
 import { json, now, setting, transaction } from "./database.ts";
+import {
+  failedArchive, issueCounts, issueRevision, issueVersion, pageRetryCounts, pendingArchiveIds,
+  retrySelection, reviewIssues, selectIssues, visibleIssues,
+} from "./issues.ts";
 import type { Worker } from "./worker.ts";
+import { getSchedule, saveSchedule } from "./schedule.ts";
 
 class HttpError extends Error {
   status: number;
@@ -89,11 +94,43 @@ function text(value: unknown, name: string, max: number): string {
   return value.trim();
 }
 
-const issueQuery = `
-  SELECT i.*,a.path,a.location,a.status,a.lossy_state
-  FROM issues i LEFT JOIN archives a ON a.id=i.archive_id
-  WHERE (a.library_id=? OR i.archive_id IS NULL)
-`;
+const issueQuery = "SELECT i.*,a.path,a.location,a.status,a.lossy_state ";
+
+function issueFilter(state: unknown, kind: unknown) {
+  if (state !== "needs_review" && state !== "reviewed" && state !== "all")
+    throw new HttpError(400, "Invalid issue state");
+  return { state, kind: kind == null ? null : text(kind, "Issue kind", 200) };
+}
+
+function batchIds(input: Record<string, unknown>) {
+  const { all, ids, excludeIds } = input;
+  let values: unknown;
+  if (all === true && ids === undefined) {
+    values = excludeIds === undefined ? [] : excludeIds;
+  } else if (all === undefined && excludeIds === undefined && Array.isArray(ids) && ids.length) {
+    values = ids;
+  } else {
+    throw new HttpError(400, "Select issue IDs or explicitly select all matching issues");
+  }
+  if (!Array.isArray(values) || values.some((id) => !Number.isSafeInteger(id) || id < 1))
+    throw new HttpError(400, "Invalid issue IDs");
+  return [...new Set<number>(values)];
+}
+
+function requireQueueSpace(db: DatabaseSync, enabled: number) {
+  if (!enabled) throw new HttpError(409, "The library is disabled");
+  const pending = db.prepare(
+    "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
+  ).get()!;
+  if (Number(pending.n) >= 20) throw new HttpError(409, "The job queue is full");
+}
+
+// Check the client's snapshot after reading the body, with no await before
+// the write. Older API clients can still submit unconditional updates.
+function checkVersion(input: Record<string, unknown>, current: string | null) {
+  if (input.version !== undefined && input.version !== current)
+    throw new HttpError(409, "The record changed. Reload it before saving again.");
+}
 
 function offline(config: Config, location: unknown, status: unknown) {
   return status === "offline" ||
@@ -107,6 +144,8 @@ export function applicationServer(
   worker: Worker,
   staticDirectory = resolve("dist"),
 ) {
+  const runPolicy = (value: unknown, maxThreads = config.threads) =>
+    parsePolicy(value, setting<number>(db, "effort", config.effort), maxThreads);
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]", ...config.allowedHosts]);
   // A wildcard listen address inside a container is not a public host name.
   if (config.host !== "0.0.0.0" && config.host !== "::") {
@@ -184,7 +223,7 @@ export function applicationServer(
       }
       if (!authorized(request, config.token))
         throw new HttpError(401, "API token required");
-      const input = ["POST", "PATCH", "DELETE"].includes(method)
+      const input = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
         ? await body(request)
         : {};
       // Re-read after the final await. A concurrent settings change can finish
@@ -212,6 +251,7 @@ export function applicationServer(
         );
         send(response, 200, {
           library,
+          issueRevision: issueRevision(db),
           totals: totals(db, library.id),
           snapshotId: db.prepare(
             "SELECT id FROM snapshots WHERE library_id=? AND recorded_at<=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
@@ -262,9 +302,31 @@ export function applicationServer(
         });
         return;
       }
-      if (method === "GET" && path === "/api/settings") {
+      if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
+        if (method === "PUT") {
+          checkVersion(input, getSchedule(db, library).version);
+          // A reduced CPU_LIMIT must not prevent turning off an old schedule.
+          const policy = runPolicy(input.policy, input.enabled === false ? 64 : config.threads);
+          saveSchedule(db, library, input, policy);
+        }
+        send(response, 200, getSchedule(db, library));
+        return;
+      }
+      if (path === "/api/settings" && (method === "GET" || method === "PATCH")) {
+        if (method === "PATCH") {
+          checkVersion(input, settings(db, library, config.effort).version);
+          const name = text(input.name, "Library name", 100);
+          const effort = numberSetting(input.effort, config.effort, 1, 10, "effort");
+          if (typeof input.enabled !== "boolean")
+            throw new HttpError(400, "enabled must be a boolean");
+          updateSettings(db, library, name, input.enabled, effort);
+          if (input.enabled && !library.enabled) worker.wake();
+        }
+        const current = method === "PATCH" ? activeLibrary(db, config.source) : library;
         send(response, 200, {
-          ...settings(db, library, config.effort),
+          ...(method === "PATCH" ? { ok: true } : {}),
+          ...settings(db, current, config.effort),
+          scheduleState: getSchedule(db, current),
           paths: {
             source: config.source,
             converted: config.converted ?? null,
@@ -274,21 +336,8 @@ export function applicationServer(
         });
         return;
       }
-      if (method === "PATCH" && path === "/api/settings") {
-        const name = text(input.name, "Library name", 100),
-          effort = numberSetting(input.effort, config.effort, 1, 10, "effort");
-        if (typeof input.enabled !== "boolean")
-          throw new HttpError(400, "enabled must be a boolean");
-        updateSettings(db, library, name, input.enabled, effort);
-        if (input.enabled && !library.enabled) worker.wake();
-        send(response, 200, { ok: true });
-        return;
-      }
       if (method === "POST" && path === "/api/runs") {
-        const policy = parsePolicy(
-          input.policy ?? {},
-          setting<number>(db, "effort", config.effort),
-        );
+        const policy = runPolicy(input.policy ?? {});
         const scope = input.scope ?? "changed";
         if (scope !== "changed" && scope !== "all")
           throw new HttpError(400, "scope must be changed or all");
@@ -305,18 +354,7 @@ export function applicationServer(
           )
             throw new HttpError(409, "Archive is not available for processing");
         }
-        if (!library.enabled)
-          throw new HttpError(409, "The library is disabled");
-        if (
-          Number(
-            db
-              .prepare(
-                "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
-              )
-              .get()!["n"],
-          ) >= 20
-        )
-          throw new HttpError(409, "The job queue is full");
+        requireQueueSpace(db, library.enabled);
         const id = enqueue(db, library, policy, scope, archiveId);
         worker.wake();
         send(response, 202, { id });
@@ -362,60 +400,107 @@ export function applicationServer(
         return;
       }
       if (method === "GET" && path === "/api/issues") {
-        const { limit, offset } = page(url),
-          state = url.searchParams.get("state") ?? "needs_review";
-        if (!["needs_review", "reviewed", "all"].includes(state))
-          throw new HttpError(400, "Invalid issue state");
+        const { limit, offset } = page(url);
+        const filter = issueFilter(url.searchParams.get("state") ?? "needs_review", url.searchParams.get("kind"));
+        const { sql, params } = selectIssues(library.id, filter);
+        const pageItems = db.prepare(`
+          ${issueQuery}, a.id IN (${pendingArchiveIds}) AS pendingRetry,
+            a.id IN (SELECT archive_id FROM transfers) AS pendingTransfer,
+            (${failedArchive}) AS failedArchive
+          ${sql} ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?
+        `).all(config.converted ? 1 : 0, ...params, limit, offset);
+        const retryCounts = pageRetryCounts(db, filter, pageItems
+          .filter((i) => i.failedArchive && !i.pendingRetry)
+          .map((i) => i.archive_id!));
         send(response, 200, {
-          items: db
-            .prepare(
-              issueQuery + " AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
-            )
-            .all(library.id, state, state, limit, offset)
-            .map((issue) => ({
+          ...issueCounts(db, library.id, filter, config.converted),
+          items: pageItems.map(({ failedArchive: _, ...issue }) => {
+            const retryableIssues = retryCounts.get(issue.archive_id!) ?? 0;
+            return {
               ...issue,
+              retryable: issue.state === "needs_review" && retryableIssues > 0,
+              retryableIssues,
+              pendingRetry: !!issue.pendingRetry,
+              pendingTransfer: !!issue.pendingTransfer,
               offline: offline(config, issue.location, issue.status),
-            })),
+            };
+          }),
         });
+        return;
+      }
+      if (method === "POST" && path === "/api/issues/batch") {
+        const { action, all } = input;
+        const filter = issueFilter(input.state, input.kind);
+        if (action !== "review" && action !== "reopen" && action !== "retry")
+          throw new HttpError(400, "Invalid batch action");
+        if (filter.state !== (action === "reopen" ? "reviewed" : "needs_review"))
+          throw new HttpError(400, "Invalid issue state for this action");
+        const ids = batchIds(input);
+        const version = text(input.version, "Selection version", 64);
+        // Everything after the final body await is synchronous. No worker or
+        // concurrent browser update can interleave validation with the write.
+        const current = issueCounts(db, library.id, filter, config.converted);
+        const selection = selectIssues(library.id, filter, ids.length ? ids : undefined, all === true);
+        const matched = ids.length ? Number(db.prepare("SELECT count(*) n " + selection.sql)
+          .get(...selection.params)!.n) : current.total;
+        // A missing or out-of-filter exclusion would silently widen the batch.
+        const expected = all === true ? current.total - ids.length : ids.length;
+        if (!matched || current.version !== version || matched !== expected)
+          throw new HttpError(409, "The issue selection changed. Refresh the list and try again.");
+        if (action === "retry") {
+          if (input.policy !== undefined || input.scope !== undefined || input.archiveId !== undefined)
+            throw new HttpError(400, "Batch retries use only the selected archives in lossless mode");
+          const { sql, params } = retrySelection(selection, config.converted);
+          const first = db.prepare("SELECT a.id " + sql + " LIMIT 1").get(...params);
+          if (!first) {
+            send(response, 200, { matched, updated: 0, queued: 0, skipped: matched, id: null });
+            return;
+          }
+          requireQueueSpace(db, library.enabled);
+          const { id, queued } = transaction(db, () => {
+            // Keep an explicit archive on the job too. An older worker must
+            // never interpret an unfamiliar scope as a library-wide run.
+            const id = enqueue(db, library, runPolicy({ mode: "lossless" }), "retry", String(first.id));
+            const targets = db.prepare(`
+              INSERT INTO retry_targets(run_id,archive_id,location,path,fingerprint)
+              SELECT DISTINCT ?,a.id,a.location,a.path,a.fingerprint ${sql}
+            `).run(id, ...params);
+            if (!targets.changes) throw new Error("No retry targets were recorded");
+            return { id, queued: Number(targets.changes) };
+          });
+          worker.wake();
+          send(response, 202, { matched, updated: 0, queued, skipped: matched - queued, id });
+          return;
+        }
+        const note = text(input.note, "Review note", 4000);
+        const updated = reviewIssues(db, selection, action === "review" ? "reviewed" : "needs_review", note);
+        send(response, 200, { matched, updated, queued: 0, skipped: 0, id: null });
         return;
       }
       match = path.match(/^\/api\/issues\/(\d+)$/);
       if ((method === "GET" || method === "PATCH") && match) {
         const id = match[1]!;
-        const issue = db.prepare(issueQuery + " AND i.id=?").get(library.id, id);
+        const issue = db.prepare(issueQuery + visibleIssues + " AND i.id=?").get(library.id, id);
         if (!issue) throw new HttpError(404, "Issue not found");
+        const version = issueVersion(issue);
         if (method === "GET") {
           const { limit, offset } = page(url);
           const events = db.prepare(
             "SELECT * FROM review_events WHERE issue_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
           ).all(id, limit, offset);
           send(response, 200, {
+            version,
             issue: { ...issue, offline: offline(config, issue.location, issue.status) },
             events,
           });
           return;
         }
+        checkVersion(input, version);
         const state = input.state;
         if (state !== "reviewed" && state !== "needs_review")
           throw new HttpError(400, "state must be reviewed or needs_review");
         const note = text(input.note, "Review note", 4000);
-        const at = now();
-        transaction(db, () => {
-          // Preserve a pre-upgrade or imported note before the first edit.
-          db.prepare(`
-            INSERT INTO review_events(issue_id,state,note,created_at)
-            SELECT id,state,note,updated_at FROM issues
-            WHERE id=? AND note<>'' AND NOT EXISTS (
-              SELECT 1 FROM review_events WHERE issue_id=issues.id
-            )
-          `).run(id);
-          db.prepare(
-            "INSERT INTO review_events(issue_id,state,note,created_at) VALUES (?,?,?,?)",
-          ).run(id, state, note, at);
-          db.prepare(
-            "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
-          ).run(state, note, at, id);
-        });
+        reviewIssues(db, { sql: visibleIssues + " AND i.id=?", params: [library.id, id] }, state, note);
         send(response, 200, { ok: true });
         return;
       }

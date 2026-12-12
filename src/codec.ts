@@ -4,6 +4,7 @@ import { open, stat } from "node:fs/promises";
 import { ArchiveError, imageFormat } from "./archive.ts";
 import type { ArchiveEntry } from "./archive.ts";
 import type { Config, Policy } from "./config.ts";
+import { runThreads } from "./config.ts";
 import { hashFile, identity } from "./files.ts";
 
 export interface Tools {
@@ -237,9 +238,10 @@ export async function convertPage(
   output: string,
   policy: Policy,
   tools: Tools,
-  config: Config,
+  limits: Config,
   signal?: AbortSignal,
 ): Promise<{ entry: ArchiveEntry; result: PageResult }> {
+  const config = { ...limits, threads: runThreads(policy, limits) };
   const result: PageResult = {
     entry: entry.name,
     outputEntry: entry.name,

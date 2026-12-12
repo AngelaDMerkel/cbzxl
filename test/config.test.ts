@@ -7,8 +7,18 @@ import {
   configFromEnv,
   parsePolicy,
   prepareDirectories,
+  runThreads,
 } from "../src/config.ts";
 import { openDatabase, transaction, verifyDatabase } from "../src/database.ts";
+
+test("per-run thread counts respect the server limit at submission and execution", () => {
+  const config = configFromEnv({ CPU_LIMIT: "2" });
+  assert.equal(runThreads(parsePolicy({}), config), 2);
+  assert.equal(runThreads(parsePolicy({ threads: 1 }), config), 1);
+  assert.equal(runThreads(parsePolicy({ threads: 4 }), config), 2);
+  for (const threads of [0, -1, 3, 1.5, "1", false, null, NaN])
+    assert.throws(() => parsePolicy({ threads }, 7, config.threads), /CPU threads/);
+});
 
 test("optional paths enable routing, defaults are lossless, and aliases cannot route into the source", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cbzxl-config-"));

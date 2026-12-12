@@ -16,7 +16,7 @@ app or run `docker compose up -d cbzxl` after editing environment settings.
 | `ALLOWED_HOSTS` | Unset | Additional names or IP addresses accepted in the HTTP `Host` header. |
 | `API_TOKEN` | Unset | Optional bearer token for all API routes. |
 | `ENCODER_EFFORT` | `7` | Default effort, 1–10. A saved UI setting overrides this for new runs. |
-| `CPU_LIMIT` | Up to `2` | Threads per native codec, 1–64. Compose also caps CPU. |
+| `CPU_LIMIT` | Up to `2` | Maximum threads per native codec, 1–64. Also bounds concurrent scan reads. Compose also caps CPU. |
 | `MEMORY_LIMIT_MB` | `2048` | Processing estimate and ImageMagick budget, 128–65536 MB. |
 | `ARCHIVE_STABLE_SECONDS` | `2` | Minimum time since modification before processing. |
 | `MAX_ARCHIVE_MB` | `8192` | Maximum source and expanded archive size, 1–65536 MB. |
@@ -73,19 +73,112 @@ to compare dates or expand its data table.
 
 ## Starting and pausing work
 
-The Settings page saves the library name, enabled state and encoder effort
+**Settings → Library** saves the library name, enabled state and encoder effort
 in SQLite. Clearing **Enable new runs** and saving prevents new submissions.
 Active work can finish and pending runs stay queued, including across
 restarts. Re-enable the library to resume. Use **Stop** to cancel active
 work or open the run list to cancel a queued job. The queue holds up to 20
 active or pending jobs and the worker processes one archive at a time.
+If another window pauses the library while you edit it, reopen Settings
+to load the new values. A stale name change cannot resume queued jobs.
 
 **Start** uses lossless mode for new, changed or unsuccessful source archives.
-Run options can include all source archives and allow an explicit lossy
+**Settings → Run once** can include all source archives and allows an explicit lossy
 distance greater than zero and at most 3. Resolve deferred inputs and transfer
-conflicts before starting a lossy run. Review details allow a lossless retry
-of an available archive. Each review and reopening records the note and time.
-Reviewing an issue leaves lossy protection in place.
+conflicts before starting a lossy run.
+
+To reduce resource use for a single job, choose **CPU threads** under
+**Run once** or pass `policy.threads` to
+`POST /api/runs`. Use a whole number from 1 through `CPU_LIMIT`. Omitting
+it uses the server limit. A lower limit applies to ImageMagick, JPEG XL
+encoding and decoding, and the number of archives inspected at once
+(up to four). Conversion still processes one archive at a time. Lowering
+`CPU_LIMIT` before restarting also caps previously queued work.
+
+## Scheduling runs
+
+CBZXL runs one optional schedule per library in the server process. In
+**Settings → Schedule**, select the days, time and time zone or set an hourly
+interval. Check the first run time, choose the conversion options, turn on
+**Enable schedule** and select **Save schedule**. The server must keep
+running. The browser can close. To pause just the schedule, turn the switch
+off and save.
+
+The schedule editor follows changes from other windows until you start
+editing. While a save is pending, any further changes remain unsaved.
+If someone else saves first, your draft stays visible. Reopen Settings to
+load the current schedule before reapplying your changes.
+
+`GET /api/schedule` returns `version`, `schedule`, `nextRun` (a UTC
+timestamp) and `error`. All four are null before setup. Include the returned
+`version` in a PUT to guard against overwriting a newer schedule. Use
+`null` to create a schedule only if none exists. A stale version returns
+HTTP 409. Omitting `version` preserves unconditional writes for existing clients.
+
+Send a complete JSON object to `PUT /api/schedule` with
+`Content-Type: application/json`, `X-CBZXL-Request: 1` and the same authorization as
+other API calls. The following example creates a disabled schedule for
+Mondays, Wednesdays and Fridays at 2 AM in New York.
+
+```json
+{
+  "version": null,
+  "enabled": false,
+  "kind": "weekly",
+  "days": [1, 3, 5],
+  "time": "02:00",
+  "timeZone": "America/New_York",
+  "scope": "changed",
+  "policy": { "mode": "lossless", "effort": 7, "threads": 1 }
+}
+```
+
+Set `enabled` to true to start scheduling. Set it back to false to
+stop future runs. Use weekday numbers 0 (Sunday) through 6 (Saturday),
+or select all seven to run daily. The time uses a 24-hour clock in the
+specified IANA time zone. A missing local minute during a clock change
+is skipped. A repeated minute runs only on its first occurrence.
+
+For an interval, replace the weekly fields with `"kind": "interval"` and
+`"hours": 6` for every six hours. Use a whole number from 1 to 168.
+Saving starts a new interval. The first run is one interval later.
+
+The schedule stores its own run settings. Use `changed` for new, changed
+or unsuccessful archives and `all` for every source archive. Omit
+`policy.threads` to follow the server limit. Lossy mode requires an
+explicit choice and uses the same protections as a manual run.
+
+The server checks on startup and every 15 seconds. A run can start
+within 60 seconds of its scheduled time. If the library was paused or busy
+at the scheduled time, that occurrence is skipped even if the library
+becomes available before the next check. Missed runs do not accumulate.
+An unavailable or replaced source directory pauses scheduling with an
+error. Verify the mounted directory before saving the schedule again.
+
+## Reviewing failures
+
+Open **Needs attention** on the overview. Use **All causes** to filter by
+failure type. Select individual issues across pages or use **Select all**
+to include every matching page, then uncheck any exceptions. Changing the
+filter clears the selection. If the list changes before confirmation,
+CBZXL asks you to select again.
+
+- **Retry losslessly** queues one job for the eligible archives. Several
+  issues on the same archive count as one retry. Check the retry and skip
+  counts before choosing **Queue one run**. Unavailable, quarantined,
+  recovered or already queued files are skipped. Files that couldn't be
+  fingerprinted need a regular run before a targeted retry. Use **View run**
+  to inspect the results. Retrying leaves review items open.
+- **Mark reviewed** records one shared note on all selected issues. Under
+  **Reviewed**, choose **Reopen selected** to record a new note and return
+  items to the queue. Both actions preserve files, prior notes and lossy
+  protection. A review decision does not exclude a file from future scans.
+- Expand an archive row and choose **Review item** for individual review
+  history, retry and conversion details. Cancelling an individual retry
+  keeps your batch selection. A **Transfer conflict** remains visible
+  until the pending transfer is cleared, even if conversion succeeded.
+  If a new diagnostic arrives while you are writing a note, check the
+  updated details and submit again. The draft note is preserved.
 
 ## Moving an existing library
 

@@ -11,6 +11,7 @@ import { SCHEMA_ID } from "./database.ts";
 import { findTools } from "./codec.ts";
 import { Worker } from "./worker.ts";
 import { applicationServer } from "./http.ts";
+import { startScheduler } from "./schedule.ts";
 
 async function main() {
   const { positionals } = parseArgs({ allowPositionals: true });
@@ -76,11 +77,12 @@ async function main() {
       });
     });
     console.log("CBZXL is ready at http://" + config.host + ":" + config.port);
-    worker.wake();
+    const scheduler = startScheduler(db, config.source, () => worker.wake());
     let closing = false;
     const close = async () => {
       if (closing) return;
       closing = true;
+      clearInterval(scheduler);
       server.close();
       server.closeIdleConnections();
       await worker.close();

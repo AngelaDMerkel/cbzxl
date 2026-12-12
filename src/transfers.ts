@@ -37,10 +37,11 @@ export async function unchanged(
   path: string,
   expected: Identity,
   hash: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (
     !sameIdentity(expected, await identity(path)) ||
-    (await hashFile(path)) !== hash ||
+    (await hashFile(path, signal)) !== hash ||
     !sameIdentity(expected, await identity(path))
   )
     throw new ArchiveError("changed", "Source changed before replacement");

@@ -1,3 +1,6 @@
+import { bindIssues, type Issue } from "./issues.ts";
+import { bindSettings } from "./settings.ts";
+import type { Progress } from "../src/worker.ts";
 import { chart } from "./charts.ts";
 import type { Point, Series } from "./charts.ts";
 
@@ -16,6 +19,7 @@ interface Run {
   error: string | null;
 }
 interface Overview {
+  issueRevision: string;
   library: { id: string; name: string; enabled: number };
   snapshotId: number | null;
   totals: {
@@ -29,29 +33,8 @@ interface Overview {
   current: Run | null;
   previous: Run | null;
   queued: number;
-  progress: {
-    stage: string;
-    total: number;
-    checked: number;
-    fraction: number;
-    startedAt: number;
-  } | null;
+  progress: Progress | null;
   error: string | null;
-}
-interface Issue {
-  id: number;
-  archive_id: string | null;
-  path: string | null;
-  kind: string;
-  message: string;
-  state: string;
-  note: string | null;
-  location: string | null;
-  offline: boolean;
-  status: string | null;
-  lossy_state: string | null;
-  created_at: string;
-  details_json: string;
 }
 interface ReviewEvent {
   state: string;
@@ -89,16 +72,6 @@ interface Archive {
   lastReplacement: { created_at: string; mode: string | null } | null;
   status: string;
   lossy_state: string;
-}
-interface Settings {
-  library: { name: string; enabled: number };
-  effort: number;
-  paths: {
-    source: string;
-    converted: string | null;
-    quarantine: string | null;
-  };
-  limits: { threads: number; memoryMb: number };
 }
 const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
@@ -157,9 +130,6 @@ let token = "",
   online = false,
   chartKey = "",
   busy = false;
-let issueState = "needs_review",
-  issueOffset = 0;
-
 function notice(message: string, modal = dialog.open) {
   const element = $(modal ? "dialog-notice" : "notice");
   element.textContent = message;
@@ -184,7 +154,7 @@ async function api<T>(
   const data = await response.json();
   if (!response.ok) {
     if (response.status === 401) showLogin();
-    throw new Error(data.error ?? "Request failed");
+    throw Object.assign(new Error(data.error ?? "Request failed"), { status: response.status });
   }
   return data as T;
 }
@@ -200,9 +170,11 @@ async function action(fn: () => Promise<void>) {
     busy = false;
   }
 }
-function showDialog(title: string, html: string) {
+function showDialog(title: string, content: string | HTMLElement) {
   $("dialog-title").textContent = title;
-  dialogContent.innerHTML = html;
+  if (typeof content === "string") dialogContent.innerHTML = content;
+  else dialogContent.replaceChildren(content);
+  dialog.scrollTop = 0;
   $("dialog-notice").hidden = true;
   if (!dialog.open) dialog.showModal();
   $("close-dialog").focus();
@@ -224,29 +196,43 @@ function archiveSummary(archive: Issue | Archive): string {
       : "No lossy restriction recorded";
   return archive.location + " · " + status + " · " + policy;
 }
+function progressDisplay(progress: Progress) {
+  const { scan, checked, total, startedAt } = progress;
+  if (scan) {
+    const { directories, found, indexed, skipped } = scan;
+    const folders = directories ? count(directories) + (directories === 1 ? " folder · " : " folders · ") : "";
+    return {
+      fraction: found ? (indexed + skipped) / found * 100 : 0,
+      detail: folders + count(found) + (found === 1 ? " archive found" : " archives found"),
+      counts: indexed || skipped ? count(indexed) + " indexed · " + count(skipped) + " skipped" : "",
+    };
+  }
+  const done = checked + progress.fraction;
+  let detail = "Estimating time remaining";
+  if (total && done >= 1) {
+    const remaining = (Date.now() - startedAt) / 1000 / done * Math.max(0, total - done);
+    detail = remaining < 60 ? "Less than a minute remaining"
+      : "About " + Math.ceil(remaining / 60) + " min remaining";
+  }
+  return {
+    fraction: total ? Math.min(100, done / total * 100) : 0,
+    detail,
+    counts: total ? count(checked) + " of " + count(total) + " complete" : "",
+  };
+}
+
 function renderOverview(data: Overview) {
   overview = data;
   $("library-name").textContent = data.library.name;
   const progress = data.progress,
     current = data.current;
   let stage = "Ready to convert",
-    eta = "",
+    detail = "",
+    counts = "",
     fraction = 0;
   if (current && progress) {
     stage = current.status === "stopping" ? "Stopping safely" : progress.stage;
-    const done = progress.checked + progress.fraction;
-    fraction = progress.total
-      ? Math.min(100, (done / progress.total) * 100)
-      : 0;
-    if (progress.total && done >= 1) {
-      const remaining =
-        ((Date.now() - progress.startedAt) / 1000 / done) *
-        Math.max(0, progress.total - done);
-      eta =
-        remaining < 60
-          ? "Less than a minute remaining"
-          : "About " + Math.ceil(remaining / 60) + " min remaining";
-    } else eta = "Estimating time remaining";
+    ({ fraction, detail, counts } = progressDisplay(progress));
   } else if (!data.library.enabled) {
     stage = "Library paused";
   } else if (data.queued) {
@@ -267,17 +253,12 @@ function renderOverview(data: Overview) {
         : 0;
   }
   $("stage").textContent = stage;
-  $("eta").textContent = eta;
-  $("run-count").textContent = progress?.total
-    ? " · " +
-      count(progress.checked) +
-      " of " +
-      count(progress.total) +
-      " complete"
-    : data.queued
-      ? " · " + data.queued + " queued"
-      : "";
-  $<HTMLProgressElement>("progress").value = fraction;
+  $("eta").textContent = detail;
+  if (!counts && data.queued) counts = count(data.queued) + " queued";
+  $("run-count").textContent = counts ? " · " + counts : "";
+  const bar = $<HTMLProgressElement>("progress");
+  bar.setAttribute("aria-label", progress?.scan ? "Archives scanned" : "Archives processed");
+  bar.value = fraction;
   const button = $<HTMLButtonElement>("run-button");
   button.textContent = current ? "Stop" : "Start";
   button.disabled =
@@ -376,6 +357,7 @@ async function refresh() {
   const data = await api<Overview>("overview");
   online = true;
   renderOverview(data);
+  await refreshSettings();
   const key = JSON.stringify([data.snapshotId, new Date().toISOString().slice(0, 10)]);
   if (key !== chartKey) {
     await trends();
@@ -386,6 +368,7 @@ async function refresh() {
 async function poll() {
   try {
     await refresh();
+    if (!busy && overview) await issues.refreshQueue(overview);
   } catch (error) {
     online = false;
     $<HTMLButtonElement>("run-button").disabled = true;
@@ -393,53 +376,6 @@ async function poll() {
     notice(error instanceof Error ? error.message : String(error), false);
   }
   setTimeout(() => void poll(), overview?.current ? 1500 : 5000);
-}
-async function issues() {
-  const { items } = await api<{ items: Issue[] }>(
-    "issues?state=" + issueState + "&offset=" + issueOffset,
-  );
-  showDialog(
-    "Needs attention",
-    '<p class="caption">Review items are retained across runs. Viewing them changes nothing.</p><div class="dialog-nav"><select id="issue-filter" aria-label="Review filter"><option value="needs_review"' +
-      (issueState === "needs_review" ? " selected" : "") +
-      '>Needs review</option><option value="all"' +
-      (issueState === "all" ? " selected" : "") +
-      ">All review history</option></select></div>" +
-      (items.length
-        ? '<table class="table"><colgroup><col width="29%"><col width="46%"><col width="25%"></colgroup><thead><tr><th>Archive</th><th>What happened</th><th>Last known status</th></tr></thead><tbody>' +
-          items
-            .map(
-              (item) =>
-                '<tr><td><button class="archive-name" data-issue="' +
-                item.id +
-                '">' +
-                escape(item.path ?? "Imported history") +
-                '</button><p class="meta">' +
-                escape(date(item.created_at)) +
-                "</p></td><td>" +
-                escape(label(item.kind)) +
-                '<p class="meta">' +
-                escape(item.message) +
-                "</p>" +
-                (item.state !== "needs_review"
-                  ? '<p class="meta">Reviewed</p>'
-                  : "") +
-                '</td><td><span class="protection">' +
-                escape(archiveSummary(item)) +
-                "</span></td></tr>",
-            )
-            .join("") +
-          "</tbody></table>"
-        : '<p class="empty">No items in this view.</p>') +
-      pagination("issues", issueOffset, items.length),
-  );
-  for (const button of dialogContent.querySelectorAll<HTMLButtonElement>(
-    "[data-issue]",
-  ))
-    button.addEventListener(
-      "click",
-      () => void action(() => review(button.dataset.issue!)),
-    );
 }
 function pagination(name: string, offset: number, length: number) {
   return (
@@ -461,14 +397,11 @@ function pagination(name: string, offset: number, length: number) {
     "</div>"
   );
 }
-async function review(id: string, offset = 0) {
-  const { issue, events } = await api<{ issue: Issue; events: ReviewEvent[] }>(
+async function review(id: string, offset = 0, draft?: string) {
+  const { issue, events, version } = await api<{ issue: Issue; events: ReviewEvent[]; version: string }>(
     "issues/" + id + "?offset=" + offset,
   );
-  const canRetry =
-    issue.archive_id &&
-    issue.location !== "quarantine" &&
-    !issue.offline && issue.status !== "missing";
+  const canRetry = issues.canRetry(issue);
   showDialog(
     "Review item",
     '<div class="actions"><button class="quiet" data-action="issues">All attention items</button></div><h3 class="detail-title">' +
@@ -492,7 +425,7 @@ async function review(id: string, offset = 0) {
       "</button>" +
       (canRetry
         ? '<button type="button" class="quiet" data-retry="' +
-          escape(issue.archive_id) +
+          issue.id +
           '">Retry losslessly</button>'
         : "") +
       (issue.archive_id
@@ -511,6 +444,12 @@ async function review(id: string, offset = 0) {
       ).join("") +
       pagination("review:" + id, offset, events.length),
   );
+  const form = $<HTMLFormElement>("review-form");
+  form.dataset.version = version;
+  if (draft !== undefined) {
+    form.querySelector("textarea")!.value = draft;
+    notice("This issue changed. Check the updated details before submitting your note again.");
+  }
 }
 async function runs(offset = 0) {
   const { items } = await api<{ items: Run[] }>("runs?offset=" + offset);
@@ -648,59 +587,17 @@ async function archiveDetails(id: string, offset = 0) {
       ),
   );
 }
-async function settings() {
-  const data = await api<Settings>("settings");
-  $("overview").hidden = true;
-  $("settings").hidden = false;
-  $("settings").innerHTML =
-    '<button class="quiet back" data-action="overview">Overview</button><h2 id="settings-title" class="settings-heading">Settings</h2><p class="caption">Every ordinary run starts lossless. Existing JPEG XL images stay unchanged.</p><form id="settings-form" class="form"><label class="field">Library name<input name="name" required maxlength="100" value="' +
-    escape(data.library.name) +
-    '"></label><label class="field"><span class="effort-label">Encoder effort<output id="effort-value">' +
-    data.effort +
-    '</output></span><input name="effort" type="range" min="1" max="10" value="' +
-    data.effort +
-    '"></label><label class="check wide"><input name="enabled" type="checkbox"' +
-    (data.library.enabled ? " checked" : "") +
-    '>Enable new runs</label><div class="actions wide"><button class="primary">Save settings</button></div></form><section class="settings-section"><h3>Directories &amp; resources</h3><p class="caption">Set these in .env, then restart CBZXL.</p><div class="form"><label class="field wide">Source<input readonly value="' +
-    escape(data.paths.source) +
-    '"></label><label class="field">Converted<input readonly value="' +
-    escape(data.paths.converted ?? "Disabled · replace source in place") +
-    '"></label><label class="field">Quarantine<input readonly value="' +
-    escape(data.paths.quarantine ?? "Disabled · keep originals in source") +
-    '"></label><p class="caption wide">' +
-    data.limits.threads +
-    " CPU threads · " +
-    count(data.limits.memoryMb) +
-    ' MB processing budget</p></div></section><section class="settings-section"><h3>Run options</h3><p class="caption">Choose settings for one run. The overview continues to default to lossless.</p><form id="options-form" class="form"><label class="field">Archives<select name="scope"><option value="changed">New, changed, or unsuccessful</option><option value="all">All source archives</option></select></label><label class="field">Mode<select name="mode" id="mode"><option value="lossless">Lossless</option><option value="lossy">Lossy</option></select></label><label class="field" id="distance-field" hidden>Lossy distance<input name="distance" disabled required type="number" min="0.1" max="3" step="0.1" value="0.5"></label><p class="caption wide" id="lossy-note" hidden>Lossy conversion changes image content. Archives with uncertain or previously lossy history remain blocked.</p><div class="actions wide"><button class="primary">Start this run</button></div></form></section>';
-}
-async function start(body: unknown = {}) {
-  await api("runs", "POST", body);
-  await refresh();
-}
 $("run-button").addEventListener(
   "click",
   () =>
     void action(async () => {
       if (overview?.current)
         await api("runs/" + overview.current.id + "/cancel", "POST", {});
-      else await start();
+      else await api("runs", "POST", {});
       await refresh();
     }),
 );
-$("attention-button").addEventListener(
-  "click",
-  () =>
-    void action(async () => {
-      issueOffset = 0;
-      issueState = "needs_review";
-      await issues();
-    }),
-);
 $("previous").addEventListener("click", () => void action(() => runs()));
-$("settings-button").addEventListener(
-  "click",
-  () => void action(() => settings()),
-);
 $("range").addEventListener("change", () => void action(() => trends()));
 $("close-dialog").addEventListener("click", () => dialog.close());
 dialog.addEventListener("click", (event) => {
@@ -715,41 +612,15 @@ dialog.addEventListener("click", (event) => {
       dialog.close();
   }
 });
-document.addEventListener("input", (event) => {
-  const target = event.target as HTMLInputElement;
-  if (target.name === "effort") $("effort-value").textContent = target.value;
-});
-document.addEventListener("change", (event) => {
-  const target = event.target as HTMLSelectElement;
-  if (target.id === "issue-filter") {
-    issueState = target.value;
-    issueOffset = 0;
-    void action(() => issues());
-  }
-  if (target.id === "mode") {
-    $("distance-field").hidden = target.value !== "lossy";
-    $("distance-field").querySelector("input")!.disabled = target.value !== "lossy";
-    $("lossy-note").hidden = target.value !== "lossy";
-  }
-});
 document.addEventListener("click", (event) => {
   const button = (event.target as Element).closest<HTMLButtonElement>("button");
   if (!button) return;
   const data = button.dataset;
-  if (data.action === "overview") {
-    $("settings").hidden = true;
-    $("overview").hidden = false;
-    return;
-  }
-  if (data.action === "issues") void action(() => issues());
+  if (data.action === "issues") void action(() => issues.open());
   if (data.action === "runs") void action(() => runs());
   if (data.run) void action(() => runDetails(data.run!));
   if (data.archive) void action(() => archiveDetails(data.archive!));
-  if (data.retry)
-    void action(async () => {
-      await start({ archiveId: data.retry, policy: { mode: "lossless" } });
-      notice("A lossless retry is queued. This review item remains open.");
-    });
+  if (data.retry) issues.retryOne(Number(data.retry));
   if (data.cancel)
     void action(async () => {
       await api("runs/" + data.cancel + "/cancel", "POST", {});
@@ -759,10 +630,7 @@ document.addEventListener("click", (event) => {
   if (data.page)
     void action(async () => {
       const offset = Number(data.offset);
-      if (data.page === "issues") {
-        issueOffset = offset;
-        await issues();
-      } else if (data.page === "runs") await runs(offset);
+      if (data.page === "runs") await runs(offset);
       else if (data.page!.startsWith("review:"))
         await review(data.page!.slice(7), offset);
       else if (data.page!.startsWith("run:"))
@@ -772,12 +640,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("submit", (event) => {
   const form = event.target as HTMLFormElement;
-  if (
-    !["login-form", "settings-form", "options-form", "review-form"].includes(
-      form.id,
-    )
-  )
-    return;
+  if (form.id !== "login-form" && form.id !== "review-form") return;
   event.preventDefault();
   const values = new FormData(form);
   void action(async () => {
@@ -786,36 +649,26 @@ document.addEventListener("submit", (event) => {
       await refresh();
       dialog.close();
     }
-    if (form.id === "settings-form") {
-      await api("settings", "PATCH", {
-        name: values.get("name"),
-        effort: Number(values.get("effort")),
-        enabled: values.get("enabled") === "on",
-      });
-      await refresh();
-      notice("Settings saved.", false);
-    }
-    if (form.id === "options-form") {
-      await start({
-        scope: values.get("scope"),
-        policy: {
-          mode: values.get("mode"),
-          ...(values.get("mode") === "lossy"
-            ? { distance: Number(values.get("distance")) }
-            : {}),
-        },
-      });
-      $("settings").hidden = true;
-      $("overview").hidden = false;
-    }
     if (form.id === "review-form") {
-      await api("issues/" + form.dataset.id, "PATCH", {
-        state: values.get("state"),
-        note: values.get("note"),
-      });
-      await issues();
+      const id = form.dataset.id!;
+      try {
+        await api("issues/" + id, "PATCH", {
+          version: form.dataset.version, state: values.get("state"), note: values.get("note"),
+        });
+      } catch (error) {
+        if (!(error instanceof Error && "status" in error && error.status === 409)) throw error;
+        await review(id, 0, form.querySelector("textarea")!.value);
+        return;
+      }
+      await issues.open();
       await refresh();
     }
   });
 });
+const issues = bindIssues({
+  api, action, refresh, showDialog, review, summary: archiveSummary, date,
+  library: () => overview?.library,
+});
+$("attention-button").onclick = () => void action(() => issues.open(true));
+const refreshSettings = bindSettings({ api, action, refresh });
 void poll();

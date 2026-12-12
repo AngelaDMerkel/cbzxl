@@ -49,11 +49,20 @@ export async function hashFile(
   path: string,
   signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   const hash = createHash("sha256");
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    for await (const chunk of handle.createReadStream({ signal }))
-      hash.update(chunk);
+    // Reuse a bounded buffer. Larger sequential reads reduce round trips on
+    // network mounts without keeping a whole archive in memory.
+    const chunk = Buffer.allocUnsafe(512 * 1024);
+    while (true) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(chunk);
+      signal?.throwIfAborted();
+      if (!bytesRead) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
   } finally {
     await handle.close();
   }
@@ -170,7 +179,7 @@ export function relativePath(value: string): string {
     throw new Error("Unsafe relative path");
   return value;
 }
-export async function safePath(
+async function pathWithSafeParents(
   root: string,
   relative: string,
   createParents = false,
@@ -195,7 +204,21 @@ export async function safePath(
     if (!contains(root, await realpath(current)))
       throw new Error("Archive path leaves its configured directory");
   }
-  const target = join(current, parts.at(-1)!);
+  return join(current, parts.at(-1)!);
+}
+
+// For existing inputs identity() validates the leaf with lstat itself.
+export async function inspectPath(root: string, relative: string) {
+  const path = await pathWithSafeParents(root, relative);
+  return { path, stamp: await identity(path) };
+}
+
+export async function safePath(
+  root: string,
+  relative: string,
+  createParents = false,
+): Promise<string> {
+  const target = await pathWithSafeParents(root, relative, createParents);
   try {
     const info = await lstat(target);
     if (info.isSymbolicLink() || !info.isFile())

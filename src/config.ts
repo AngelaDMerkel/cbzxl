@@ -186,8 +186,9 @@ export interface Policy {
   mode: "lossless" | "lossy";
   effort: number;
   distance: number;
+  threads?: number;
 }
-export function parsePolicy(value: unknown, defaultEffort = 7): Policy {
+export function parsePolicy(value: unknown, defaultEffort = 7, maxThreads = 64): Policy {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("A conversion policy is required");
   const input = value as Record<string, unknown>;
@@ -205,5 +206,16 @@ export function parsePolicy(value: unknown, defaultEffort = 7): Policy {
   ) {
     throw new Error("Lossy distance must be greater than 0 and at most 3");
   }
-  return { mode, effort, distance };
+  const policy: Policy = { mode, effort, distance };
+  if (input.threads !== undefined) {
+    if (typeof input.threads !== "number")
+      throw new Error("CPU threads must be a number");
+    policy.threads = numberSetting(input.threads, maxThreads, 1, maxThreads, "CPU threads");
+  }
+  return policy;
+}
+
+// The installation's CPU limit may have fallen since this run was queued.
+export function runThreads(policy: Policy, config: Config): number {
+  return Math.min(policy.threads ?? config.threads, config.threads);
 }
