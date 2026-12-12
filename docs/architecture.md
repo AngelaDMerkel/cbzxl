@@ -20,30 +20,50 @@ and decoding. The browser bundle has no runtime dependencies.
 
 ## Conversion and recovery
 
-Discovery records file identity and SHA-256. A private workspace receives flat
-temporary files so archive paths cannot escape it. Each ZIP entry is size/CRC
-checked; unsafe paths, duplicates, and special-file entries are rejected.
+Discovery records file identity and computes SHA-256 for eligible archives.
+Extraction uses flat temporary names inside a private workspace. The reader
+checks each ZIP entry's size and CRC and rejects unsafe paths, duplicates and
+special files.
 
-JPEG lossless output must reconstruct the original JPEG bytes exactly. Other
-accepted lossless output must decode to the same oriented 16-bit RGBA pixels
-and ICC profile. TIFF/BMP preparation is checked separately before encoding.
-Accepted lossy output must decode, retain dimensions/orientation and colour
-profile, and satisfy both page and final-archive size checks. Existing JPEG XL
-and unsupported entries are never passed to the encoder.
+Lossless JPEG conversion must reconstruct the original JPEG bytes exactly.
+Other lossless conversions must reproduce the oriented 16-bit RGBA pixels and
+ICC profile. CBZXL checks the prepared TIFF/BMP pixels before encoding and
+requires the decoder to write a fresh file at a separate path. Lossy output
+must decode and pass the dimension, orientation and colour profile checks.
+Each converted page and the rebuilt archive must be smaller. Existing JPEG XL
+and unsupported entries never go to the encoder.
 
-A transfer intent stores the complete accepted result, page history, source
-identity/hash, destination hash, and staging identity before a source can be
-removed. Staging is adjacent to the destination and fsynced. In-place output is
-renamed atomically; separate routing uses a no-overwrite link. Publication is
-verified again and the directory synced. The exact source identity and contents
-must still match before deletion. Final history and counters commit together
-with removal of the transfer intent, so recovery counts the result once.
+### Publishing and recovering an archive
 
-Recovery refuses unrelated or changed destinations, changed sources, and paths
-outside the configured roots. Conflicting transfers remain durable, produce
-attention items, and exclude their paths from fresh processing. Temporary
-workspaces carrying the application's ownership marker are reclaimed at startup;
-unrecognized directories are not removed.
+1. CBZXL copies verified output to a hidden staging file beside its destination,
+   syncs it and verifies its hash. A SQLite transfer record reserves the
+   destination and stores the source and staging identities, both hashes,
+   the intended result and page history.
+2. Both routes use a private, recorded directory beside the source to hold
+   the original. The worker checks the displaced file's identity and hash.
+   Publication requires hard links on the destination filesystem.
+
+   - **In place.** The worker checks hard-link support, moves the original
+     and links the staged output into place. The archive name is absent
+     while CBZXL verifies the displaced original. A file arriving at that
+     name prevents the link and survives the conflict.
+   - **Converted or quarantine directory.** CBZXL links the output first.
+     It syncs and verifies the destination and checks it again after hashing
+     the source, before moving the original. The source and destination can
+     reside on separate filesystems.
+
+3. The worker syncs the destination file and its parent directories through
+   the configured root on every publication or recovery. It verifies the
+   published file and commits history, counters and the transfer's
+   `committed` state together. Only then does it remove staging and the
+   verified original. If cleanup stops, the next recovery resumes cleanup
+   without counting the result again.
+
+Startup and each run retry pending transfers. Unexpected files, changed
+identities, unavailable roots or sync failures can block a transfer. CBZXL
+records an issue and excludes both paths from new work. Preserve the database
+and hidden `.cbzxl-*` files and directories while resolving a conflict.
+The scratch cleanup at startup removes only marked application workspaces.
 
 ## Durable evidence
 
