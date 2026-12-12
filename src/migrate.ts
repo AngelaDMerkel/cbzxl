@@ -642,7 +642,8 @@ export async function migrate(
       if (
         receipt.source === sourcePath &&
         receipt.target === targetPath &&
-        ["prepared", "published", "completed"].includes(receipt.status)
+        ["prepared", "published", "completed"].includes(receipt.status) &&
+        (receipt.status !== "completed" || receipt.sourceRemoved)
       ) {
         if (
           receipt.sourceRoot !== resolve(options.sourceRoot) ||
@@ -807,6 +808,9 @@ export async function migrate(
           ) as MigrationReport;
           if (
             receipt.source !== sourcePath ||
+            receipt.target !== targetPath ||
+            receipt.sourceKind !== kind ||
+            !["prepared", "published", "completed"].includes(receipt.status) ||
             receipt.sourceDigest !== report.sourceDigest ||
             receipt.targetDigest !== (await hashFile(targetPath)) ||
             receipt.sourceRoot !== report.sourceRoot ||
@@ -865,6 +869,15 @@ export async function migrate(
       }
       if (options.dryRun) {
         return { ...report, status: "dry_run", sourceRemoved: false };
+      }
+      // A separate cleanup request can follow a completed retaining import.
+      // Restore the durable checkpoint before unlinking so a crash between
+      // removal and the final receipt can still be recovered.
+      if (options.removeSource && report.status === "completed") {
+        report.status = "published";
+        report.sourceRemoved = false;
+        delete report.finishedAt;
+        await atomicJson(reportPath, report);
       }
       const publishedIdentity = await identity(targetPath);
       if (

@@ -116,33 +116,37 @@ test("published destination survives a cleanup failure and retry does not duplic
   }
 });
 
-test("recovery completes a receipt interrupted after the old database was removed", async (t) => {
-  const f = await fixture();
-  legacy(f.source);
-  const unlink = fs.unlink;
-  const failure = t.mock.method(fs, "unlink", async (path: PathLike) => {
-    await unlink(path);
-    if (String(path) === f.source) throw new Error("interrupted after removal");
+for (const separateCleanup of [false, true]) {
+  test(`recovery completes a receipt interrupted after removal (separate cleanup: ${separateCleanup})`, async (t) => {
+    const f = await fixture();
+    legacy(f.source);
+    if (separateCleanup) assert.equal((await migrate(f)).sourceRemoved, false);
+    const unlink = fs.unlink;
+    const failure = t.mock.method(fs, "unlink", async (path: PathLike) => {
+      await unlink(path);
+      if (String(path) === f.source)
+        throw new Error("interrupted after removal");
+    });
+    try {
+      await assert.rejects(
+        migrate({ ...f, removeSource: true }),
+        /interrupted after removal/,
+      );
+      await assert.rejects(fs.stat(f.source));
+      failure.mock.restore();
+      const receipt = await migrate(f);
+      assert.equal(receipt.status, "completed");
+      assert.equal(receipt.sourceRemoved, true);
+      assert.equal(
+        (await migrate({ ...f, removeSource: true })).status,
+        "completed",
+      );
+    } finally {
+      failure.mock.restore();
+      await fs.rm(f.dir, { recursive: true, force: true });
+    }
   });
-  try {
-    await assert.rejects(
-      migrate({ ...f, removeSource: true }),
-      /interrupted after removal/,
-    );
-    await assert.rejects(fs.stat(f.source));
-    failure.mock.restore();
-    const receipt = await migrate(f);
-    assert.equal(receipt.status, "completed");
-    assert.equal(receipt.sourceRemoved, true);
-    assert.equal(
-      (await migrate({ ...f, removeSource: true })).status,
-      "completed",
-    );
-  } finally {
-    failure.mock.restore();
-    await fs.rm(f.dir, { recursive: true, force: true });
-  }
-});
+}
 
 test("a destination changed after publication cannot authorize source deletion", async (t) => {
   const f = await fixture();
