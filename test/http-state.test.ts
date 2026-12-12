@@ -159,9 +159,15 @@ test("batch decisions share a note, preserve history and honor every filter acro
     {}, { ids: [] }, { ids: ["1"] }, { ids: [-1] }, { ids: [1], all: true }, { ids: [], all: true },
     { ids: [1], version: "" }, { ids: [1], state: "all" }, { all: true, note: " " },
     { all: true, action: "reopen" }, { all: "true" },
+    { excludeIds: [1] }, { ids: [1], excludeIds: [] }, { all: true, ids: [1], excludeIds: [2] },
+    { all: true, excludeIds: null }, { all: true, excludeIds: 1 }, { all: true, excludeIds: ["1"] },
+    { all: true, excludeIds: [0] }, { all: true, excludeIds: [1.5] }, { all: true, version: "" },
   ]) assert.equal((await batch(bad)).status, 400, JSON.stringify(bad));
-  for (const ids of [[1, 4], [1, 5], [2, 3], [1, 99]])
+  for (const ids of [[1, 4], [1, 5], [2, 3], [1, 99]]) {
     assert.equal((await batch({ ids })).status, 409);
+    assert.equal((await batch({ all: true, excludeIds: ids })).status, 409);
+  }
+  assert.equal((await batch({ all: true, excludeIds: [1, 2] })).status, 409);
   assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
 
   assert.deepEqual(await batch({ all: true }), {
@@ -183,6 +189,65 @@ test("batch decisions share a note, preserve history and honor every filter acro
   const open = await list("needs_review");
   assert.equal((await batch({ ids: [1], version: open.version })).status, 200);
   assert.equal((await list("needs_review")).total, 1);
+});
+
+test("review and reopen all except deselected issues preserve the excluded audit history", async (t) => {
+  const { db, request } = fixture(t);
+  db.exec(`
+    INSERT INTO issues(id,kind,message,created_at,updated_at) VALUES
+      (1,'failure','a','',''), (2,'failure','b','',''), (3,'failure','c','',''), (4,'other','d','','');
+  `);
+  const list = async (state: string) => (await request(
+    "GET", "/api/issues?kind=failure&limit=1&state=" + state,
+  )).data as { version: string };
+  const review = {
+    action: "review", state: "needs_review", kind: "failure", all: true, excludeIds: [2, 2],
+    note: "Checked", version: (await list("needs_review")).version,
+  };
+  const batch = (input: object) => request("POST", "/api/issues/batch", input);
+  assert.deepEqual(await batch(review), {
+    status: 200, data: { matched: 2, updated: 2, queued: 0, skipped: 0, id: null },
+  });
+  assert.equal((await batch({ ...review, excludeIds: [] })).status, 409);
+  const reopen = {
+    ...review, action: "reopen", state: "reviewed", note: "Recheck", version: (await list("reviewed")).version,
+  };
+  assert.equal((await batch(reopen)).status, 409); // ID 2 is not in the reviewed set.
+  assert.deepEqual(await batch({ ...reopen, excludeIds: [1] }), {
+    status: 200, data: { matched: 1, updated: 1, queued: 0, skipped: 0, id: null },
+  });
+  assert.deepEqual(db.prepare("SELECT issue_id,note FROM review_events ORDER BY id").all()
+    .map((row) => [row.issue_id, row.note]), [[1, "Checked"], [3, "Checked"], [3, "Recheck"]]);
+});
+
+test("deselecting one issue keeps its archive eligible until all matching issues are excluded", async (t) => {
+  const { db, request, library } = fixture(t);
+  const insert = db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,fingerprint,created_at,updated_at)
+      VALUES (?,?,?,'failed',?,'','')
+  `);
+  for (const id of ["a", "b", "c"]) insert.run(id, library.id, id + ".cbz", "a".repeat(64));
+  db.exec(`
+    INSERT INTO issues(id,archive_id,kind,message,created_at,updated_at) VALUES
+      (1,'a','failure','a1','',''), (2,'b','failure','b1','',''), (3,'c','failure','c','',''),
+      (4,'a','failure','a2','',''), (5,'b','failure','b2','',''), (6,'b','other','b3','','');
+  `);
+  const page = (await request("GET", "/api/issues?kind=failure&limit=1")).data as {
+    version: string; total: number; retryable: number; items: { retryableIssues: number }[];
+  };
+  assert.equal(page.total, 5);
+  assert.equal(page.retryable, 3);
+  assert.equal(page.items[0]!.retryableIssues, 2);
+  const response = await request("POST", "/api/issues/batch", {
+    action: "retry", state: "needs_review", kind: "failure", version: page.version,
+    all: true, excludeIds: [1, 2, 2, 5],
+  });
+  const { id } = response.data as { id: string };
+  assert.deepEqual(response, {
+    status: 202, data: { matched: 2, updated: 0, queued: 2, skipped: 0, id },
+  });
+  assert.deepEqual(db.prepare("SELECT archive_id FROM retry_targets WHERE run_id=? ORDER BY archive_id")
+    .all(id).map((r) => r.archive_id), ["a", "c"]);
 });
 
 test("batch selection catches mid-request changes before any decision is written", async (t) => {

@@ -14,7 +14,12 @@ export interface IssueFilter {
   kind: string | null;
 }
 
-export function selectIssues(library: string, filter: IssueFilter, ids?: number[]) {
+export function selectIssues(
+  library: string,
+  filter: IssueFilter,
+  ids?: number[],
+  exclude = false,
+) {
   const params: SQLInputValue[] = [library];
   let sql = visibleIssues;
   if (filter.state !== "all") {
@@ -26,7 +31,7 @@ export function selectIssues(library: string, filter: IssueFilter, ids?: number[
     params.push(filter.kind);
   }
   if (ids) {
-    sql += " AND i.id IN (SELECT value FROM json_each(?))";
+    sql += ` AND i.id ${exclude ? "NOT IN" : "IN"} (SELECT value FROM json_each(?))`;
     params.push(json(ids));
   }
   return { sql, params };

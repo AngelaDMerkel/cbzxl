@@ -101,6 +101,21 @@ function issueFilter(state: unknown, kind: unknown) {
   return { state, kind: kind == null ? null : text(kind, "Issue kind", 200) };
 }
 
+function batchIds(input: Record<string, unknown>) {
+  const { all, ids, excludeIds } = input;
+  let values: unknown;
+  if (all === true && ids === undefined) {
+    values = excludeIds === undefined ? [] : excludeIds;
+  } else if (all === undefined && excludeIds === undefined && Array.isArray(ids) && ids.length) {
+    values = ids;
+  } else {
+    throw new HttpError(400, "Select issue IDs or explicitly select all matching issues");
+  }
+  if (!Array.isArray(values) || values.some((id) => !Number.isSafeInteger(id) || id < 1))
+    throw new HttpError(400, "Invalid issue IDs");
+  return [...new Set<number>(values)];
+}
+
 function requireQueueSpace(db: DatabaseSync, enabled: number) {
   if (!enabled) throw new HttpError(409, "The library is disabled");
   const pending = db.prepare(
@@ -404,28 +419,23 @@ export function applicationServer(
         return;
       }
       if (method === "POST" && path === "/api/issues/batch") {
-        const { action, all, ids } = input;
+        const { action, all } = input;
         const filter = issueFilter(input.state, input.kind);
         if (action !== "review" && action !== "reopen" && action !== "retry")
           throw new HttpError(400, "Invalid batch action");
         if (filter.state !== (action === "reopen" ? "reviewed" : "needs_review"))
           throw new HttpError(400, "Invalid issue state for this action");
-        let selected: number[] | undefined;
-        if (Array.isArray(ids) && ids.length && all === undefined) {
-          if (ids.some((id) => !Number.isSafeInteger(id) || id < 1))
-            throw new HttpError(400, "Invalid issue ID");
-          selected = [...new Set<number>(ids)];
-        } else if (all !== true || ids !== undefined) {
-          throw new HttpError(400, "Select issue IDs or explicitly select all matching issues");
-        }
+        const ids = batchIds(input);
         const version = text(input.version, "Selection version", 64);
         // Everything after the final body await is synchronous. No worker or
         // concurrent browser update can interleave validation with the write.
         const current = issueCounts(db, library.id, filter, config.converted);
-        const selection = selectIssues(library.id, filter, selected);
-        const matched = selected ? Number(db.prepare("SELECT count(*) n " + selection.sql)
+        const selection = selectIssues(library.id, filter, ids.length ? ids : undefined, all === true);
+        const matched = ids.length ? Number(db.prepare("SELECT count(*) n " + selection.sql)
           .get(...selection.params)!.n) : current.total;
-        if (!matched || current.version !== version || (selected && selected.length !== matched))
+        // A missing or out-of-filter exclusion would silently widen the batch.
+        const expected = all === true ? current.total - ids.length : ids.length;
+        if (!matched || current.version !== version || matched !== expected)
           throw new HttpError(409, "The issue selection changed. Refresh the list and try again.");
         if (action === "retry") {
           if (input.policy !== undefined || input.scope !== undefined || input.archiveId !== undefined)
