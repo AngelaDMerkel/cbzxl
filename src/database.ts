@@ -97,6 +97,10 @@ export function openDatabase(path: string): DatabaseSync {
         created_at TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS review_history ON review_events(issue_id,id);
+      CREATE TRIGGER IF NOT EXISTS issue_edits AFTER UPDATE ON issues BEGIN
+        INSERT INTO meta(key,value) VALUES('issue_edits:'||NEW.kind,1)
+        ON CONFLICT(key) DO UPDATE SET value=value+1;
+      END;
     `);
     db.exec("COMMIT");
     return db;

@@ -118,6 +118,84 @@ test("review and reopen events preserve the previous decision with its timestamp
   assert.equal((await request("GET", "/api/issues/2")).status, 404);
 });
 
+test("batch decisions share a note, preserve history and honor every filter across pages", async (t) => {
+  const { db, library, request } = fixture(t);
+  db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,lossy_state,created_at,updated_at)
+      VALUES ('book',?,'book.cbz','failed','lossy','','')
+  `).run(library.id);
+  db.exec(`
+    INSERT INTO libraries(id,name,root_path) VALUES ('other','Elsewhere','/elsewhere');
+    INSERT INTO archives(id,library_id,path,created_at,updated_at)
+      VALUES ('foreign','other','other.cbz','','');
+    INSERT INTO issues(id,archive_id,kind,message,note,created_at,updated_at) VALUES
+      (1,'book','bad_zip','first','Imported','2025','2025'),
+      (2,'book','bad_zip','second','','2026','2026'),
+      (3,'book','resource_limit','third','','2026','2026'),
+      (4,'foreign','bad_zip','other library','','2026','2026'),
+      (5,NULL,'bad_zip','ambiguous','','2026','2026');
+  `);
+  const list = async (state: string, offset = 0) => (await request(
+    "GET", "/api/issues?state=" + state + "&kind=bad_zip&limit=1&offset=" + offset,
+  )).data as { total: number; items: { id: number }[]; kinds: unknown[]; version: string };
+  const first = await list("needs_review");
+  const second = await list("needs_review", 1);
+  assert.equal(first.version, second.version);
+  assert.equal(first.total, 2);
+  assert.deepEqual(first.kinds, [{ kind: "bad_zip", count: 2 }, { kind: "resource_limit", count: 1 }]);
+  assert.equal(first.items[0]!.id, 2);
+  assert.equal(second.items[0]!.id, 1);
+  const body = {
+    action: "review", state: "needs_review", kind: "bad_zip", version: first.version, note: "Checked",
+  };
+  const batch = (input: object) => request("POST", "/api/issues/batch", { ...body, ...input });
+  for (const bad of [
+    {}, { ids: [] }, { ids: ["1"] }, { ids: [-1] }, { ids: [1], all: true }, { ids: [], all: true },
+    { ids: [1], version: "" }, { ids: [1], state: "all" }, { all: true, note: " " },
+    { all: true, action: "reopen" }, { all: "true" },
+  ]) assert.equal((await batch(bad)).status, 400, JSON.stringify(bad));
+  for (const ids of [[1, 4], [1, 5], [2, 3], [1, 99]])
+    assert.equal((await batch({ ids })).status, 409);
+  assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
+
+  assert.deepEqual(await batch({ all: true }), {
+    status: 200, data: { matched: 2, updated: 2, queued: 0, skipped: 0, id: null },
+  });
+  assert.equal((await list("needs_review")).total, 0);
+  const reviewed = await list("reviewed");
+  assert.equal(reviewed.total, 2);
+  assert.equal((await batch({
+    ids: [2, 1, 2], action: "reopen", state: "reviewed", note: "Check again", version: reviewed.version,
+  })).status, 200);
+  assert.deepEqual(db.prepare("SELECT issue_id,note FROM review_events ORDER BY id")
+    .all().map((row) => [row.issue_id, row.note]), [
+      [1, "Imported"], [1, "Checked"], [2, "Checked"], [1, "Check again"], [2, "Check again"],
+    ]);
+  assert.equal(db.prepare("SELECT lossy_state FROM archives WHERE id='book'").get()!.lossy_state, "lossy");
+  assert.equal((await batch({ all: true })).status, 409);
+  const open = await list("needs_review");
+  assert.equal((await batch({ ids: [1], version: open.version })).status, 200);
+  assert.equal((await list("needs_review")).total, 1);
+});
+
+test("batch selection catches mid-request changes before any decision is written", async (t) => {
+  const { db, request } = fixture(t);
+  db.exec(`
+    INSERT INTO issues(id,kind,message,created_at,updated_at)
+      VALUES(1,'failure','Please review','2025','2025'),(2,'failure','Problem','2025','2025');
+  `);
+  const list = async () => (await request("GET", "/api/issues")).data as { version: string };
+  const choose = async (sql: string) => request("POST", "/api/issues/batch", {
+    action: "review", state: "needs_review", all: true, note: "Done", version: (await list()).version,
+  }, async () => db.exec(sql));
+  assert.equal((await choose("UPDATE issues SET message='New error' WHERE id=1")).status, 409);
+  assert.equal((await choose(`
+    INSERT INTO issues(id,kind,message,created_at,updated_at) VALUES(3,'failure','new','2025','2025')
+  `)).status, 409);
+  assert.equal(db.prepare("SELECT count(*) n FROM issues WHERE state='reviewed'").get()!.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
+});
+
 test("disabled and offline converted storage prevent retries", async (t) => {
   const { db, library, request, config } = fixture(t);
   db.prepare(`

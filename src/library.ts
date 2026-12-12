@@ -6,6 +6,7 @@ import type { Formats } from "./archive.ts";
 import type { PageResult } from "./codec.ts";
 import type { Identity } from "./files.ts";
 import { json, now, setting, setSetting, transaction } from "./database.ts";
+import { visibleIssues } from "./issues.ts";
 
 export interface Library {
   id: string;
@@ -388,7 +389,7 @@ export function totals(db: DatabaseSync, library: string) {
   const needs = Number(
     db
       .prepare(
-        "SELECT count(*) AS n FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE (a.library_id=? OR i.archive_id IS NULL) AND i.state='needs_review'",
+        "SELECT count(*) AS n " + visibleIssues + " AND i.state='needs_review'",
       )
       .get(library)!["n"],
   );

@@ -14,7 +14,8 @@ import {
 } from "./library.ts";
 import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
-import { json, now, setting, transaction } from "./database.ts";
+import { json, now, setting } from "./database.ts";
+import { issueCounts, reviewIssues, selectIssues, visibleIssues } from "./issues.ts";
 import type { Worker } from "./worker.ts";
 import { getSchedule, saveSchedule } from "./schedule.ts";
 
@@ -90,11 +91,13 @@ function text(value: unknown, name: string, max: number): string {
   return value.trim();
 }
 
-const issueQuery = `
-  SELECT i.*,a.path,a.location,a.status,a.lossy_state
-  FROM issues i LEFT JOIN archives a ON a.id=i.archive_id
-  WHERE (a.library_id=? OR i.archive_id IS NULL)
-`;
+const issueQuery = "SELECT i.*,a.path,a.location,a.status,a.lossy_state ";
+
+function issueFilter(state: unknown, kind: unknown) {
+  if (state !== "needs_review" && state !== "reviewed" && state !== "all")
+    throw new HttpError(400, "Invalid issue state");
+  return { state, kind: kind == null ? null : text(kind, "Issue kind", 200) };
+}
 
 function offline(config: Config, location: unknown, status: unknown) {
   return status === "offline" ||
@@ -371,16 +374,14 @@ export function applicationServer(
         return;
       }
       if (method === "GET" && path === "/api/issues") {
-        const { limit, offset } = page(url),
-          state = url.searchParams.get("state") ?? "needs_review";
-        if (!["needs_review", "reviewed", "all"].includes(state))
-          throw new HttpError(400, "Invalid issue state");
+        const { limit, offset } = page(url);
+        const filter = issueFilter(url.searchParams.get("state") ?? "needs_review", url.searchParams.get("kind"));
+        const { sql, params } = selectIssues(library.id, filter);
         send(response, 200, {
+          ...issueCounts(db, library.id, filter),
           items: db
-            .prepare(
-              issueQuery + " AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
-            )
-            .all(library.id, state, state, limit, offset)
+            .prepare(issueQuery + sql + " ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?")
+            .all(...params, limit, offset)
             .map((issue) => ({
               ...issue,
               offline: offline(config, issue.location, issue.status),
@@ -388,10 +389,39 @@ export function applicationServer(
         });
         return;
       }
+      if (method === "POST" && path === "/api/issues/batch") {
+        const { action, all, ids } = input;
+        const filter = issueFilter(input.state, input.kind);
+        if (action !== "review" && action !== "reopen")
+          throw new HttpError(400, "Invalid batch action");
+        if (filter.state !== (action === "reopen" ? "reviewed" : "needs_review"))
+          throw new HttpError(400, "Invalid issue state for this action");
+        let selected: number[] | undefined;
+        if (Array.isArray(ids) && ids.length && all === undefined) {
+          if (ids.some((id) => !Number.isSafeInteger(id) || id < 1))
+            throw new HttpError(400, "Invalid issue ID");
+          selected = [...new Set<number>(ids)];
+        } else if (all !== true || ids !== undefined) {
+          throw new HttpError(400, "Select issue IDs or explicitly select all matching issues");
+        }
+        const version = text(input.version, "Selection version", 64);
+        // Everything after the final body await is synchronous. No worker or
+        // concurrent browser update can interleave validation with the write.
+        const current = issueCounts(db, library.id, filter);
+        const selection = selectIssues(library.id, filter, selected);
+        const matched = selected ? Number(db.prepare("SELECT count(*) n " + selection.sql)
+          .get(...selection.params)!.n) : current.total;
+        if (!matched || current.version !== version || (selected && selected.length !== matched))
+          throw new HttpError(409, "The issue selection changed. Refresh the list and try again.");
+        const note = text(input.note, "Review note", 4000);
+        const updated = reviewIssues(db, selection, action === "review" ? "reviewed" : "needs_review", note);
+        send(response, 200, { matched, updated, queued: 0, skipped: 0, id: null });
+        return;
+      }
       match = path.match(/^\/api\/issues\/(\d+)$/);
       if ((method === "GET" || method === "PATCH") && match) {
         const id = match[1]!;
-        const issue = db.prepare(issueQuery + " AND i.id=?").get(library.id, id);
+        const issue = db.prepare(issueQuery + visibleIssues + " AND i.id=?").get(library.id, id);
         if (!issue) throw new HttpError(404, "Issue not found");
         if (method === "GET") {
           const { limit, offset } = page(url);
@@ -408,23 +438,7 @@ export function applicationServer(
         if (state !== "reviewed" && state !== "needs_review")
           throw new HttpError(400, "state must be reviewed or needs_review");
         const note = text(input.note, "Review note", 4000);
-        const at = now();
-        transaction(db, () => {
-          // Preserve a pre-upgrade or imported note before the first edit.
-          db.prepare(`
-            INSERT INTO review_events(issue_id,state,note,created_at)
-            SELECT id,state,note,updated_at FROM issues
-            WHERE id=? AND note<>'' AND NOT EXISTS (
-              SELECT 1 FROM review_events WHERE issue_id=issues.id
-            )
-          `).run(id);
-          db.prepare(
-            "INSERT INTO review_events(issue_id,state,note,created_at) VALUES (?,?,?,?)",
-          ).run(id, state, note, at);
-          db.prepare(
-            "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
-          ).run(state, note, at, id);
-        });
+        reviewIssues(db, { sql: visibleIssues + " AND i.id=?", params: [library.id, id] }, state, note);
         send(response, 200, { ok: true });
         return;
       }
