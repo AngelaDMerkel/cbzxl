@@ -21,6 +21,7 @@ test("authenticated browser shows accurate history, navigable trends and valid r
     SOURCE_DIR: source,
     SCRATCH_DIR: join(dir, "scratch"),
     API_TOKEN: "synthetic-browser-token",
+    CPU_LIMIT: "2",
   }));
   const db = openDatabase(":memory:");
   const library = activeLibrary(db, config.source);
@@ -102,17 +103,101 @@ test("authenticated browser shows accurate history, navigable trends and valid r
     await page.getByRole("button", { name: "Close dialog" }).click();
 
     await page.getByRole("button", { name: "Settings" }).click();
-    await page.locator("#mode").selectOption("lossy");
-    await page.getByLabel("Lossy distance").fill("4");
-    await page.locator("#mode").selectOption("lossless");
-    assert.ok(await page.locator('[name="distance"]').isDisabled());
+    const once = page.locator("#options-form");
+    const schedule = page.locator("#schedule-form");
+    const tab = async (name: string) => {
+      const button = page.getByRole("tab", { name, exact: true });
+      await button.click();
+      assert.equal(await button.getAttribute("aria-selected"), "true");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    };
+    const saveSchedule = async () => {
+      const saved = page.waitForResponse((r) =>
+        r.request().method() === "PUT" && r.url().endsWith("/api/schedule"),
+      );
+      await schedule.getByRole("button", { name: "Save schedule" }).click();
+      const response = await saved;
+      assert.equal(response.status(), 200);
+      return response.json();
+    };
+    await page.locator("#settings-form").waitFor();
+    await tab("Run once");
+    assert.equal(await once.locator("[name=scope]").inputValue(), "changed");
+    assert.equal(await once.locator("[name=mode]").inputValue(), "lossless");
+    assert.equal(await once.locator("[name=threads]").inputValue(), "");
+    assert.equal(await once.locator("[name=effort]").inputValue(), String(config.effort));
+    await once.locator("[name=scope]").selectOption("all");
+    await once.locator("[name=effort]").fill("4");
+    await once.locator("[name=threads]").selectOption("1");
+    await once.locator("[name=mode]").selectOption("lossy");
+    await once.locator("[name=distance]").fill("4");
+    await once.locator("[name=mode]").selectOption("lossless");
+    assert.ok(await once.locator("[name=distance]").isDisabled());
+
+    await tab("Schedule");
+    const enabled = schedule.locator("[name=enabled]");
+    assert.equal(await enabled.isChecked(), false);
+    await enabled.check();
+    await schedule.locator("[name=kind]").selectOption("weekly");
+    await schedule.getByRole("button", { name: "Every day" }).click();
+    assert.equal(await schedule.locator("[name=days]:checked").count(), 7);
+    await schedule.getByRole("button", { name: "Weekdays only" }).click();
+    await schedule.locator("[name=time]").fill("08:15");
+    await schedule.locator("[name=timeZone]").selectOption("America/New_York");
+    await schedule.locator("[name=mode]").selectOption("lossy");
+    await schedule.locator("[name=distance]").fill("0.7");
+    await schedule.locator("[name=effort]").fill("6");
+    await schedule.locator("[name=threads]").selectOption("2");
+
+    // Switching tabs must keep drafts separate, including hidden lossy fields.
+    await tab("Library");
+    assert.equal(await page.locator("#settings-form [name=effort]").inputValue(), String(config.effort));
+    await tab("Run once");
+    assert.equal(await once.locator("[name=effort]").inputValue(), "4");
+    assert.equal(await once.locator("[name=threads]").inputValue(), "1");
+    assert.ok(await once.locator("[name=distance]").isDisabled());
+    await tab("Schedule");
+    const weekly = await saveSchedule();
+    assert.deepEqual(weekly.schedule, {
+      enabled: true, kind: "weekly", days: [1, 2, 3, 4, 5],
+      time: "08:15", timeZone: "America/New_York", scope: "changed",
+      policy: { mode: "lossy", effort: 6, distance: 0.7, threads: 2 },
+    });
+    assert.ok(Number.isFinite(Date.parse(weekly.nextRun)));
+    await schedule.getByText(/^Next run\b/).waitFor();
+    await schedule.locator("[name=kind]").selectOption("interval");
+    await schedule.locator("[name=hours]").fill("12");
+    await schedule.locator("[name=mode]").selectOption("lossless");
+    await schedule.locator("[name=threads]").selectOption("");
+    const interval = await saveSchedule();
+    assert.deepEqual(interval.schedule, {
+      enabled: true, kind: "interval", hours: 12, scope: "changed",
+      policy: { mode: "lossless", effort: 6, distance: 0 },
+    });
+    assert.ok(Number.isFinite(Date.parse(interval.nextRun)));
+    await enabled.uncheck();
+    const disabled = await saveSchedule();
+    assert.equal(disabled.nextRun, null);
+    assert.equal(disabled.schedule.enabled, false);
+    assert.equal(db.prepare("SELECT count(*) n FROM runs").get()?.n, 0);
+
+    await tab("Run once");
     const posted = page.waitForResponse((r) =>
       r.request().method() === "POST" && r.url().endsWith("/api/runs"),
     );
     await page.getByRole("button", { name: "Start this run" }).click();
     const run = await posted;
     assert.equal(run.status(), 202);
-    assert.deepEqual(run.request().postDataJSON().policy, { mode: "lossless" });
+    assert.deepEqual(run.request().postDataJSON(), {
+      scope: "all", policy: { mode: "lossless", effort: 4, threads: 1 },
+    });
+    await page.locator("#overview").waitFor();
+    await page.getByRole("button", { name: "Settings" }).click();
+    await tab("Schedule");
+    assert.equal(await enabled.isChecked(), false);
+    assert.equal(await schedule.locator("[name=kind]").inputValue(), "interval");
+    assert.equal(await schedule.locator("[name=hours]").inputValue(), "12");
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
     await page.locator("#overview").waitFor();
     assert.deepEqual(errors, []);
   } finally {

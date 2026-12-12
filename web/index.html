@@ -102,11 +102,122 @@
             </select></label
           >
         </section>
-        <section
-          id="settings"
-          hidden
-          aria-labelledby="settings-title"
-        ></section>
+        <section id="settings" hidden aria-labelledby="settings-title">
+          <h2 id="settings-title">Settings</h2>
+          <div class="settings-tabs" role="tablist" aria-label="Settings">
+            <button role="tab" id="library-tab" aria-controls="settings-form" aria-selected="true">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4v12M7 3v13m4-11v11m2-12 4 12"/></svg>
+              Library
+            </button>
+            <button role="tab" id="once-tab" aria-controls="options-form" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h4m4 0h8M2 10h10m4 0h2M2 15h2m4 0h10M8 3v4m6 1v4m-8 1v4"/></svg>
+              Run once
+            </button>
+            <button role="tab" id="schedule-tab" aria-controls="schedule-form" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v2M6 2v4m7-4v4M2 8h10"/><circle cx="14" cy="14" r="4.5"/><path d="M14 12v2l1.5 1"/></svg>
+              Schedule
+            </button>
+          </div>
+
+          <form id="settings-form" class="form" role="tabpanel" aria-labelledby="library-tab">
+            <label class="check wide"><input name="enabled" type="checkbox">Enable new runs</label>
+            <label class="field">Library name<input name="name" required maxlength="100"></label>
+            <label class="field">
+              <span class="effort-label">Default encoder effort <span class="effort-value" aria-hidden="true"></span></span>
+              <input name="effort" type="range" min="1" max="10">
+            </label>
+            <section class="wide resources">
+              <h3>Directories &amp; resources</h3>
+              <dl>
+                <dt>Source</dt><dd id="library-source"></dd>
+                <dt>Converted</dt><dd id="library-converted"></dd>
+                <dt>Quarantine</dt><dd id="library-quarantine"></dd>
+                <dt>Server limits</dt><dd id="library-limits"></dd>
+              </dl>
+            </section>
+            <div class="wide settings-footer">
+              <span>New runs use lossless conversion by default.</span>
+              <button class="primary">Save settings</button>
+            </div>
+          </form>
+
+          <form id="options-form" class="form" role="tabpanel" aria-labelledby="once-tab" hidden>
+            <h3 class="wide">One-time run options</h3>
+            <div class="wide settings-footer">
+              <span id="once-hint"></span>
+              <button class="primary">Start this run</button>
+            </div>
+          </form>
+
+          <form id="schedule-form" class="form" role="tabpanel" aria-labelledby="schedule-tab" hidden>
+            <div class="wide settings-line">
+              <label class="check"><input name="enabled" type="checkbox">Enable schedule</label>
+              <span id="schedule-state"></span>
+            </div>
+            <label class="field">Repeat
+              <select name="kind">
+                <option value="weekly">Selected days</option>
+                <option value="interval">Hourly interval</option>
+              </select>
+            </label>
+            <label class="field" id="schedule-clock">Start time
+              <input type="time" name="time" value="02:00" required>
+            </label>
+            <label class="field" id="schedule-interval" hidden>Interval in hours
+              <input type="number" name="hours" min="1" max="168" value="6" required disabled>
+            </label>
+            <div class="wide" id="schedule-weekly">
+              <div class="settings-line">
+                <span id="days-label">Run on</span>
+                <button class="quiet" type="button" id="select-days">Every day</button>
+              </div>
+              <div class="weekdays" role="group" aria-labelledby="days-label">
+                <label><input type="checkbox" name="days" value="1" checked>Mon</label>
+                <label><input type="checkbox" name="days" value="2">Tue</label>
+                <label><input type="checkbox" name="days" value="3" checked>Wed</label>
+                <label><input type="checkbox" name="days" value="4">Thu</label>
+                <label><input type="checkbox" name="days" value="5" checked>Fri</label>
+                <label><input type="checkbox" name="days" value="6">Sat</label>
+                <label><input type="checkbox" name="days" value="0">Sun</label>
+              </div>
+              <label class="settings-line">Time zone<select name="timeZone" required></select></label>
+            </div>
+            <div class="wide schedule-preview" role="status">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l3 2"/></svg>
+              <span id="schedule-next"></span>
+            </div>
+            <p class="wide" role="alert" id="schedule-error" hidden></p>
+            <h3 class="wide">Scheduled run options</h3>
+            <div class="wide settings-footer">
+              <span>Scheduled runs are skipped while busy or paused.</span>
+              <button class="primary">Save schedule</button>
+            </div>
+          </form>
+          <p id="settings-feedback" role="status"></p>
+        </section>
+        <template id="run-fields">
+          <label class="field">Archives
+            <select name="scope">
+              <option value="changed">New, changed, or unsuccessful</option>
+              <option value="all">All source archives</option>
+            </select>
+          </label>
+          <label class="field">Conversion
+            <select name="mode">
+              <option value="lossless">Lossless</option>
+              <option value="lossy">Lossy</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="effort-label">Encoder effort <span class="effort-value" aria-hidden="true"></span></span>
+            <input name="effort" type="range" min="1" max="10">
+          </label>
+          <label class="field">CPU threads<select name="threads"></select></label>
+          <label class="field" data-lossy hidden>Lossy distance
+            <input name="distance" type="number" min="0" max="3" step="any" value="0.5" required disabled>
+          </label>
+          <p class="lossy-warning" data-lossy hidden>Lossy conversion changes image content. Archives with uncertain or previously lossy history stay protected.</p>
+        </template>
       </main>
       <p id="notice" class="notice" role="alert" hidden></p>
     </div>

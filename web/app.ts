@@ -1,3 +1,4 @@
+import { bindSettings } from "./settings.ts";
 import { chart } from "./charts.ts";
 import type { Point, Series } from "./charts.ts";
 
@@ -89,16 +90,6 @@ interface Archive {
   lastReplacement: { created_at: string; mode: string | null } | null;
   status: string;
   lossy_state: string;
-}
-interface Settings {
-  library: { name: string; enabled: number };
-  effort: number;
-  paths: {
-    source: string;
-    converted: string | null;
-    quarantine: string | null;
-  };
-  limits: { threads: number; memoryMb: number };
 }
 const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
@@ -376,6 +367,7 @@ async function refresh() {
   const data = await api<Overview>("overview");
   online = true;
   renderOverview(data);
+  await refreshSettings(!!data.library.enabled);
   const key = JSON.stringify([data.snapshotId, new Date().toISOString().slice(0, 10)]);
   if (key !== chartKey) {
     await trends();
@@ -648,31 +640,6 @@ async function archiveDetails(id: string, offset = 0) {
       ),
   );
 }
-async function settings() {
-  const data = await api<Settings>("settings");
-  $("overview").hidden = true;
-  $("settings").hidden = false;
-  $("settings").innerHTML =
-    '<button class="quiet back" data-action="overview">Overview</button><h2 id="settings-title" class="settings-heading">Settings</h2><p class="caption">Every ordinary run starts lossless. Existing JPEG XL images stay unchanged.</p><form id="settings-form" class="form"><label class="field">Library name<input name="name" required maxlength="100" value="' +
-    escape(data.library.name) +
-    '"></label><label class="field"><span class="effort-label">Encoder effort<output id="effort-value">' +
-    data.effort +
-    '</output></span><input name="effort" type="range" min="1" max="10" value="' +
-    data.effort +
-    '"></label><label class="check wide"><input name="enabled" type="checkbox"' +
-    (data.library.enabled ? " checked" : "") +
-    '>Enable new runs</label><div class="actions wide"><button class="primary">Save settings</button></div></form><section class="settings-section"><h3>Directories &amp; resources</h3><p class="caption">Set these in .env, then restart CBZXL.</p><div class="form"><label class="field wide">Source<input readonly value="' +
-    escape(data.paths.source) +
-    '"></label><label class="field">Converted<input readonly value="' +
-    escape(data.paths.converted ?? "Disabled · replace source in place") +
-    '"></label><label class="field">Quarantine<input readonly value="' +
-    escape(data.paths.quarantine ?? "Disabled · keep originals in source") +
-    '"></label><p class="caption wide">' +
-    data.limits.threads +
-    " CPU threads · " +
-    count(data.limits.memoryMb) +
-    ' MB processing budget</p></div></section><section class="settings-section"><h3>Run options</h3><p class="caption">Choose settings for one run. The overview continues to default to lossless.</p><form id="options-form" class="form"><label class="field">Archives<select name="scope"><option value="changed">New, changed, or unsuccessful</option><option value="all">All source archives</option></select></label><label class="field">Mode<select name="mode" id="mode"><option value="lossless">Lossless</option><option value="lossy">Lossy</option></select></label><label class="field" id="distance-field" hidden>Lossy distance<input name="distance" disabled required type="number" min="0.1" max="3" step="0.1" value="0.5"></label><p class="caption wide" id="lossy-note" hidden>Lossy conversion changes image content. Archives with uncertain or previously lossy history remain blocked.</p><div class="actions wide"><button class="primary">Start this run</button></div></form></section>';
-}
 async function start(body: unknown = {}) {
   await api("runs", "POST", body);
   await refresh();
@@ -697,10 +664,6 @@ $("attention-button").addEventListener(
     }),
 );
 $("previous").addEventListener("click", () => void action(() => runs()));
-$("settings-button").addEventListener(
-  "click",
-  () => void action(() => settings()),
-);
 $("range").addEventListener("change", () => void action(() => trends()));
 $("close-dialog").addEventListener("click", () => dialog.close());
 dialog.addEventListener("click", (event) => {
@@ -715,10 +678,6 @@ dialog.addEventListener("click", (event) => {
       dialog.close();
   }
 });
-document.addEventListener("input", (event) => {
-  const target = event.target as HTMLInputElement;
-  if (target.name === "effort") $("effort-value").textContent = target.value;
-});
 document.addEventListener("change", (event) => {
   const target = event.target as HTMLSelectElement;
   if (target.id === "issue-filter") {
@@ -726,21 +685,11 @@ document.addEventListener("change", (event) => {
     issueOffset = 0;
     void action(() => issues());
   }
-  if (target.id === "mode") {
-    $("distance-field").hidden = target.value !== "lossy";
-    $("distance-field").querySelector("input")!.disabled = target.value !== "lossy";
-    $("lossy-note").hidden = target.value !== "lossy";
-  }
 });
 document.addEventListener("click", (event) => {
   const button = (event.target as Element).closest<HTMLButtonElement>("button");
   if (!button) return;
   const data = button.dataset;
-  if (data.action === "overview") {
-    $("settings").hidden = true;
-    $("overview").hidden = false;
-    return;
-  }
   if (data.action === "issues") void action(() => issues());
   if (data.action === "runs") void action(() => runs());
   if (data.run) void action(() => runDetails(data.run!));
@@ -772,12 +721,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("submit", (event) => {
   const form = event.target as HTMLFormElement;
-  if (
-    !["login-form", "settings-form", "options-form", "review-form"].includes(
-      form.id,
-    )
-  )
-    return;
+  if (form.id !== "login-form" && form.id !== "review-form") return;
   event.preventDefault();
   const values = new FormData(form);
   void action(async () => {
@@ -785,28 +729,6 @@ document.addEventListener("submit", (event) => {
       token = String(values.get("token"));
       await refresh();
       dialog.close();
-    }
-    if (form.id === "settings-form") {
-      await api("settings", "PATCH", {
-        name: values.get("name"),
-        effort: Number(values.get("effort")),
-        enabled: values.get("enabled") === "on",
-      });
-      await refresh();
-      notice("Settings saved.", false);
-    }
-    if (form.id === "options-form") {
-      await start({
-        scope: values.get("scope"),
-        policy: {
-          mode: values.get("mode"),
-          ...(values.get("mode") === "lossy"
-            ? { distance: Number(values.get("distance")) }
-            : {}),
-        },
-      });
-      $("settings").hidden = true;
-      $("overview").hidden = false;
     }
     if (form.id === "review-form") {
       await api("issues/" + form.dataset.id, "PATCH", {
@@ -818,4 +740,5 @@ document.addEventListener("submit", (event) => {
     }
   });
 });
+const refreshSettings = bindSettings({ api, action, refresh });
 void poll();
