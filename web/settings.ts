@@ -129,9 +129,6 @@ function preview(state: ScheduleState, allowed: boolean, edited: boolean) {
   byId("select-days").textContent = days.every((box) => box.checked) ? "Weekdays only" : "Every day";
   const noDays = weekly && !rule.days.length;
   days[0]!.setCustomValidity(noDays ? "Select at least one day." : "");
-  byId("schedule-state").textContent = !on ? "Off" : !allowed || state.error ? "Paused" : "On";
-  byId("schedule-error").hidden = !state.error;
-  byId("schedule-error").textContent = state.error ?? "";
 
   const next = byId("schedule-next");
   if (noDays) next.textContent = "Select at least one day.";
@@ -161,28 +158,113 @@ interface Actions {
   refresh: () => Promise<void>;
 }
 
+type Draft = { baseVersion: ScheduleState["version"] };
+
+// The form owns the unsaved values. Each edit gets a new identity so a late
+// acknowledgement can only confirm the exact draft that was submitted.
+function scheduleEditor(api: Actions["api"], settings: Settings, initial: ScheduleState) {
+  let saved = initial;
+  let draft: Draft | null = null;
+  let saving = false;
+  let allowed = !!settings.library.enabled;
+  const submit = schedule.querySelector<HTMLButtonElement>("button.primary")!;
+
+  function populate() {
+    loadOptions(schedule, settings, saved.schedule);
+    loadRecurrence(saved.schedule);
+  }
+
+  function render() {
+    const conflict = !!draft && draft.baseVersion !== saved.version;
+    submit.disabled = saving || conflict;
+    const status = !saved.schedule?.enabled ? "Off" : !allowed || saved.error ? "Paused" : "On";
+    byId("schedule-state").textContent = saving ? "Saving…"
+      : draft ? "Unsaved changes · currently " + status.toLowerCase() : status;
+    const error = conflict
+      ? "The schedule changed elsewhere. Your draft is unsaved. Reopen Settings to load the saved schedule."
+      : saved.error;
+    byId("schedule-error").hidden = !error;
+    byId("schedule-error").textContent = error ?? "";
+    preview(saved, allowed, !!draft);
+    if (conflict) byId("schedule-next").textContent = "This draft can’t replace the newer schedule.";
+  }
+
+  populate();
+  render();
+
+  return {
+    edit() {
+      draft = { baseVersion: draft ? draft.baseVersion : saved.version };
+      render();
+    },
+
+    async save() {
+      if (submit.disabled) return;
+      const submitted = draft;
+      const input = {
+        version: saved.version, ...recurrence(), enabled: enabled(schedule).checked, ...runOptions(schedule),
+      };
+      saving = true;
+      render();
+      try {
+        saved = await api<ScheduleState>("schedule", "PUT", input);
+        if (submitted === draft) {
+          draft = null;
+          if (!schedule.hidden) feedback.textContent = "Schedule saved.";
+        } else {
+          // Later edits build on our own successful save, not on a different client's.
+          draft = { baseVersion: saved.version };
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "status" in error && error.status === 409)) throw error;
+        saved = await api<ScheduleState>("schedule");
+        if (!draft) {
+          populate();
+          feedback.textContent = "The schedule changed elsewhere. The saved schedule has been reloaded.";
+        }
+      } finally {
+        saving = false;
+        render();
+      }
+    },
+
+    async sync(libraryEnabled: boolean, isCurrent: () => boolean) {
+      if (saving) return;
+      const before = saved;
+      const fresh = await api<ScheduleState>("schedule");
+      if (saving || before !== saved || !isCurrent()) return;
+      const changed = fresh.version !== saved.version;
+      if (!changed && fresh.nextRun === saved.nextRun && allowed === libraryEnabled) return;
+      allowed = libraryEnabled;
+      saved = fresh;
+      if (changed) {
+        if (!schedule.hidden) feedback.textContent = "";
+        if (!draft) populate();
+      }
+      render();
+    },
+  };
+}
+
 export function bindSettings({ api, action, refresh }: Actions) {
   const section = byId("settings");
   const toggle = byId<HTMLButtonElement>("settings-button");
   const selectLibrary = setupTabs();
-  let allowed = false;
-  let edited = false;
-  let state: ScheduleState;
+  let editor: ReturnType<typeof scheduleEditor> | null = null;
   let defaultEffort: number;
   const fields = byId<HTMLTemplateElement>("run-fields");
   for (const form of [once, schedule])
     form.querySelector(".settings-footer")!.before(fields.content.cloneNode(true));
 
-  function availability(value: boolean) {
-    allowed = value;
+  function availability(allowed: boolean) {
     once.querySelector<HTMLButtonElement>("button.primary")!.disabled = !allowed;
     byId("once-hint").textContent = allowed
       ? "These options won’t change your schedule."
       : "Enable new runs in Library first.";
-    preview(state, allowed, edited);
   }
 
   function close() {
+    editor = null;
     section.hidden = true;
     byId("overview").hidden = false;
     toggle.textContent = "Settings";
@@ -190,12 +272,10 @@ export function bindSettings({ api, action, refresh }: Actions) {
   }
 
   toggle.onclick = () => void action(async () => {
-    if (!section.hidden) return close();
+    if (editor) return close();
     const [data, saved] = await Promise.all([
       api<Settings>("settings"), api<ScheduleState>("schedule"),
     ]);
-    state = saved;
-    edited = false;
     defaultEffort = data.effort;
     field(library, "name").value = data.library.name;
     field(library, "effort").value = String(defaultEffort);
@@ -208,8 +288,7 @@ export function bindSettings({ api, action, refresh }: Actions) {
       (data.limits.threads === 1 ? " CPU thread · " : " CPU threads · ") +
       data.limits.memoryMb.toLocaleString() + " MB";
     loadOptions(once, data);
-    loadOptions(schedule, data, state.schedule);
-    loadRecurrence(state.schedule);
+    editor = scheduleEditor(api, data, saved);
     availability(!!data.library.enabled);
     byId("overview").hidden = true;
     section.hidden = false;
@@ -220,60 +299,47 @@ export function bindSettings({ api, action, refresh }: Actions) {
   function onEdit(form: HTMLFormElement) {
     feedback.textContent = "";
     updateOptions(form);
-    if (form === schedule) {
-      edited = true;
-      preview(state, allowed, edited);
-    }
+    if (form === schedule) editor?.edit();
   }
+
   byId("select-days").onclick = () => {
     const weekdaysOnly = days.every((box) => box.checked);
     for (const box of days) box.checked = !weekdaysOnly || !["0", "6"].includes(box.value);
     onEdit(schedule);
   };
+
+  async function saveLibrary() {
+    const effort = Number(field(library, "effort").value);
+    const allow = enabled(library).checked;
+    await api("settings", "PATCH", { name: field(library, "name").value, effort, enabled: allow });
+    if (Number(field(once, "effort").value) === defaultEffort) {
+      field(once, "effort").value = String(effort);
+      updateOptions(once);
+    }
+    defaultEffort = effort;
+    if (!library.hidden) feedback.textContent = "Settings saved.";
+    await refresh();
+  }
+
   for (const form of [library, once, schedule]) {
     form.oninput = () => onEdit(form);
     form.onsubmit = (event) => {
       event.preventDefault();
       void action(async () => {
         feedback.textContent = "";
-        if (form === once) {
-          await api("runs", "POST", runOptions(once));
-          close();
-          await refresh();
-        } else if (form === library) {
-          const effort = Number(field(library, "effort").value);
-          const allow = enabled(library).checked;
-          await api("settings", "PATCH", { name: field(library, "name").value, effort, enabled: allow });
-          if (Number(field(once, "effort").value) === defaultEffort) {
-            field(once, "effort").value = String(effort);
-            updateOptions(once);
-          }
-          defaultEffort = effort;
-          state = await api<ScheduleState>("schedule");
-          availability(allow);
-          feedback.textContent = "Settings saved.";
-          await refresh();
-        } else {
-          const input = { ...recurrence(), enabled: enabled(schedule).checked, ...runOptions(schedule) };
-          state = await api<ScheduleState>("schedule", "PUT", input);
-          edited = false;
-          preview(state, allowed, edited);
-          feedback.textContent = "Schedule saved.";
-        }
+        if (form === schedule) return editor?.save();
+        if (form === library) return saveLibrary();
+        await api("runs", "POST", runOptions(once));
+        close();
+        await refresh();
       });
     };
   }
 
-  // The scheduler advances its stored timestamp even if a busy slot was skipped.
-  // Never reload form fields while the user is editing them.
   return async (libraryEnabled: boolean) => {
-    if (section.hidden || !state) return;
-    const previous = state;
-    if (libraryEnabled !== allowed || (state.nextRun && Date.parse(state.nextRun) <= Date.now())) {
-      const fresh = await api<ScheduleState>("schedule");
-      if (section.hidden || previous !== state) return;
-      state = fresh;
-      availability(libraryEnabled);
-    }
+    const session = editor;
+    if (!session) return;
+    availability(libraryEnabled);
+    await session.sync(libraryEnabled, () => session === editor);
   };
 }

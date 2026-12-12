@@ -220,6 +220,94 @@ test("authenticated browser shows accurate history, navigable trends and valid r
   }
 });
 
+test("schedule acknowledgements and polls never confirm a newer unsaved draft", async (t) => {
+  const { connect, config } = await fixture(t);
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  try {
+    const { page, errors } = await connect(browser);
+    const schedule = page.locator("#schedule-form");
+    const enabled = schedule.locator("[name=enabled]");
+    const mode = schedule.locator("[name=mode]");
+    const hours = schedule.locator("[name=hours]");
+    const save = schedule.getByRole("button", { name: "Save schedule" });
+    const open = async () => {
+      await page.locator("#settings-button").click();
+      await page.getByRole("tab", { name: "Schedule" }).click();
+    };
+    const url = new URL("/api/schedule", page.url()).href;
+    const headers = {
+      Authorization: "Bearer " + config.token, "X-CBZXL-Request": "1",
+    };
+    await open();
+    await enabled.check();
+    await schedule.locator("[name=kind]").selectOption("interval");
+    await hours.fill("6");
+    await mode.selectOption("lossy");
+
+    // Hold only the acknowledgement. The write has already reached SQLite.
+    const requested = page.waitForRequest((r) => r.url() === url && r.method() === "PUT");
+    const release = Promise.withResolvers<void>();
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      const response = await route.fetch();
+      await release.promise;
+      await route.fulfill({ response });
+    });
+    await save.click();
+    try {
+      await requested;
+      await enabled.uncheck();
+      assert.ok(await save.isDisabled());
+    } finally {
+      release.resolve();
+    }
+    await page.locator("#schedule-state").getByText(/Unsaved changes.*currently on/).waitFor();
+    assert.equal(await enabled.isChecked(), false);
+    assert.equal(await page.locator("#settings-feedback").textContent(), "");
+    assert.equal((await (await page.request.get(url, { headers })).json()).schedule.enabled, true);
+
+    // The second submission uses the newly acknowledged version.
+    await save.click();
+    await page.getByText("Schedule saved.", { exact: true }).waitFor();
+    assert.equal((await (await page.request.get(url, { headers })).json()).schedule.enabled, false);
+
+    // A second client can change the configuration long before the next slot.
+    const replacement = {
+      enabled: true, kind: "interval", hours: 9, scope: "changed",
+      policy: { mode: "lossless", effort: 3, threads: 1 },
+    };
+    const put = async (value: boolean) => {
+      const response = await page.request.put(url, { headers, data: { ...replacement, enabled: value } });
+      assert.equal(response.status(), 200);
+    };
+    await put(true);
+    await page.locator("#schedule-state").getByText("On", { exact: true }).waitFor();
+    assert.equal(await enabled.isChecked(), true);
+    assert.equal(await hours.inputValue(), "9");
+    assert.equal(await mode.inputValue(), "lossless");
+    assert.equal(await schedule.locator("[name=effort]").inputValue(), "3");
+    assert.equal(await page.locator("#settings-feedback").textContent(), "");
+    await put(false);
+    await page.locator("#schedule-state").getByText("Off", { exact: true }).waitFor();
+    assert.equal(await enabled.isChecked(), false);
+
+    // The same change with a local draft must leave the draft intact.
+    await hours.fill("12");
+    await put(true);
+    await page.locator("#schedule-error").getByText(/changed elsewhere/).waitFor();
+    assert.equal(await hours.inputValue(), "12");
+    assert.ok(await save.isDisabled());
+    await page.locator("#settings-button").click();
+    await open();
+    assert.equal(await hours.inputValue(), "9");
+    assert.equal(await enabled.isChecked(), true);
+    assert.ok(await save.isEnabled());
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("batch review, reopening and lossless retries respect selection across pages", async (t) => {
   const { db, config, library, worker, connect } = await fixture(t);
   config.stableSeconds = 0;
