@@ -186,18 +186,20 @@ export function inheritedProtection(
   return orphan ? "unknown" : "unprocessed";
 }
 
-export function reconcileProtection(db: DatabaseSync, library: string): void {
+export function reconcileProtection(db: DatabaseSync, library: string, targets?: string[]): void {
   // Complete discovery can identify imported evidence after its duplicates.
   // Persist it before conversion changes any matching archive's fingerprint.
   const update = db.prepare(
     "UPDATE archives AS a SET lossy_state=?,updated_at=? " +
       "WHERE a.library_id=? AND a.fingerprint IS NOT NULL " +
+      (targets ? "AND a.id IN (SELECT value FROM json_each(?)) " : "") +
       "AND a.lossy_state<>'lossy' AND a.lossy_state<>? " +
       "AND a.fingerprint IN (SELECT fingerprint FROM archives " +
       "WHERE library_id=? AND fingerprint IS NOT NULL AND lossy_state=?)",
   );
+  const selection = targets ? [json(targets)] : [];
   for (const protection of ["lossy", "unknown"] as const) {
-    update.run(protection, now(), library, protection, library, protection);
+    update.run(protection, now(), library, ...selection, protection, library, protection);
   }
 }
 export function addIssue(
@@ -321,7 +323,10 @@ export function enqueue(
       .get(library.id, library.root_path)
   )
     throw new Error("The library is disabled or has moved");
-  if (!["changed", "all"].includes(scope))
+  if (scope === "retry") {
+    if (!path || policy.mode !== "lossless" || scheduledIdentity !== undefined)
+      throw new Error("Batch retries require an explicit lossless selection");
+  } else if (!["changed", "all"].includes(scope))
     throw new Error("scope must be changed or all");
   const queued = Number(
     db

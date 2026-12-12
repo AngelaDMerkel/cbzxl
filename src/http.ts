@@ -14,8 +14,10 @@ import {
 } from "./library.ts";
 import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
-import { json, now, setting } from "./database.ts";
-import { issueCounts, reviewIssues, selectIssues, visibleIssues } from "./issues.ts";
+import { json, now, setting, transaction } from "./database.ts";
+import {
+  issueCounts, retryableIssue, retrySelection, reviewIssues, selectIssues, visibleIssues,
+} from "./issues.ts";
 import type { Worker } from "./worker.ts";
 import { getSchedule, saveSchedule } from "./schedule.ts";
 
@@ -97,6 +99,14 @@ function issueFilter(state: unknown, kind: unknown) {
   if (state !== "needs_review" && state !== "reviewed" && state !== "all")
     throw new HttpError(400, "Invalid issue state");
   return { state, kind: kind == null ? null : text(kind, "Issue kind", 200) };
+}
+
+function requireQueueSpace(db: DatabaseSync, enabled: number) {
+  if (!enabled) throw new HttpError(409, "The library is disabled");
+  const pending = db.prepare(
+    "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
+  ).get()!;
+  if (Number(pending.n) >= 20) throw new HttpError(409, "The job queue is full");
 }
 
 function offline(config: Config, location: unknown, status: unknown) {
@@ -317,18 +327,7 @@ export function applicationServer(
           )
             throw new HttpError(409, "Archive is not available for processing");
         }
-        if (!library.enabled)
-          throw new HttpError(409, "The library is disabled");
-        if (
-          Number(
-            db
-              .prepare(
-                "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
-              )
-              .get()!["n"],
-          ) >= 20
-        )
-          throw new HttpError(409, "The job queue is full");
+        requireQueueSpace(db, library.enabled);
         const id = enqueue(db, library, policy, scope, archiveId);
         worker.wake();
         send(response, 202, { id });
@@ -377,13 +376,17 @@ export function applicationServer(
         const { limit, offset } = page(url);
         const filter = issueFilter(url.searchParams.get("state") ?? "needs_review", url.searchParams.get("kind"));
         const { sql, params } = selectIssues(library.id, filter);
+        const retries = retrySelection({ sql, params }, config.converted);
         send(response, 200, {
           ...issueCounts(db, library.id, filter),
+          retryable: db.prepare("SELECT count(DISTINCT a.id) n " + retries.sql).get(...retries.params)!.n,
           items: db
-            .prepare(issueQuery + sql + " ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?")
-            .all(...params, limit, offset)
+            .prepare(issueQuery + ", (" + retryableIssue + ") AS retryable " + sql +
+              " ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?")
+            .all(config.converted ? 1 : 0, ...params, limit, offset)
             .map((issue) => ({
               ...issue,
+              retryable: !!issue.retryable,
               offline: offline(config, issue.location, issue.status),
             })),
         });
@@ -392,7 +395,7 @@ export function applicationServer(
       if (method === "POST" && path === "/api/issues/batch") {
         const { action, all, ids } = input;
         const filter = issueFilter(input.state, input.kind);
-        if (action !== "review" && action !== "reopen")
+        if (action !== "review" && action !== "reopen" && action !== "retry")
           throw new HttpError(400, "Invalid batch action");
         if (filter.state !== (action === "reopen" ? "reviewed" : "needs_review"))
           throw new HttpError(400, "Invalid issue state for this action");
@@ -413,6 +416,31 @@ export function applicationServer(
           .get(...selection.params)!.n) : current.total;
         if (!matched || current.version !== version || (selected && selected.length !== matched))
           throw new HttpError(409, "The issue selection changed. Refresh the list and try again.");
+        if (action === "retry") {
+          if (input.policy !== undefined || input.scope !== undefined || input.archiveId !== undefined)
+            throw new HttpError(400, "Batch retries use only the selected archives in lossless mode");
+          const { sql, params } = retrySelection(selection, config.converted);
+          const first = db.prepare("SELECT a.id " + sql + " LIMIT 1").get(...params);
+          if (!first) {
+            send(response, 200, { matched, updated: 0, queued: 0, skipped: matched, id: null });
+            return;
+          }
+          requireQueueSpace(db, library.enabled);
+          const { id, queued } = transaction(db, () => {
+            // Keep an explicit archive on the job too. An older worker must
+            // never interpret an unfamiliar scope as a library-wide run.
+            const id = enqueue(db, library, runPolicy({ mode: "lossless" }), "retry", String(first.id));
+            const targets = db.prepare(`
+              INSERT INTO retry_targets(run_id,archive_id,location,path,fingerprint)
+              SELECT DISTINCT ?,a.id,a.location,a.path,a.fingerprint ${sql}
+            `).run(id, ...params);
+            if (!targets.changes) throw new Error("No retry targets were recorded");
+            return { id, queued: Number(targets.changes) };
+          });
+          worker.wake();
+          send(response, 202, { matched, updated: 0, queued, skipped: matched - queued, id });
+          return;
+        }
         const note = text(input.note, "Review note", 4000);
         const updated = reviewIssues(db, selection, action === "review" ? "reviewed" : "needs_review", note);
         send(response, 200, { matched, updated, queued: 0, skipped: 0, id: null });

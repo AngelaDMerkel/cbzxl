@@ -5,16 +5,18 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { writeArchive } from "../src/archive.ts";
+import { hashFile } from "../src/files.ts";
 import { configFromEnv, prepareDirectories } from "../src/config.ts";
 import { openDatabase } from "../src/database.ts";
 import { applicationServer } from "../src/http.ts";
-import { activeLibrary } from "../src/library.ts";
+import { activeLibrary, addIssue } from "../src/library.ts";
 import { Worker } from "../src/worker.ts";
 
 // Deliver an optional settings mutation between two request body chunks.
 // Direct dispatch makes the race deterministic without opening a socket.
 function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
-  const db = openDatabase(":memory:");
+  const db = openDatabase(env.DB_PATH ?? ":memory:");
   const source = mkdtempSync(join(tmpdir(), "cbzxl-http-source-"));
   const config = configFromEnv({ ...env, SOURCE_DIR: source });
   const library = activeLibrary(db, config.source);
@@ -23,7 +25,7 @@ function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   });
   t.after(async () => {
     await worker.close();
-    db.close();
+    if (db.isOpen) db.close();
     await rm(source, { recursive: true, force: true });
   });
   const wake = t.mock.method(worker, "wake", () => {});
@@ -194,6 +196,142 @@ test("batch selection catches mid-request changes before any decision is written
   `)).status, 409);
   assert.equal(db.prepare("SELECT count(*) n FROM issues WHERE state='reviewed'").get()!.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
+});
+
+test("retry selection counts unique failures and never widens the requested scope", async (t) => {
+  const { db, library, request, wake } = fixture(t);
+  const archive = db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,location,created_at,updated_at)
+      VALUES (?,?,?,?,?,'','')
+  `);
+  const issue = db.prepare(`
+    INSERT INTO issues(archive_id,kind,message,created_at,updated_at) VALUES (?,'error','Retry','','')
+  `);
+  for (const [index, status] of [
+    "failed", "blocked", "deferred", "optimized", "unchanged", "retained", "missing", "offline",
+    "failed", "failed",
+  ].entries()) {
+    const id = String(index + 1);
+    archive.run(id, library.id, id + ".cbz", status,
+      index === 8 ? "quarantine" : index === 9 ? "converted" : "source");
+    issue.run(id);
+  }
+  issue.run("1"); // The same archive has two open issues.
+  const list = async () => (await request("GET", "/api/issues")).data as {
+    items: { id: number; retryable: boolean }[]; retryable: number; version: string;
+  };
+  const before = await list();
+  assert.equal(before.retryable, 3);
+  assert.deepEqual(before.items.filter((i) => i.retryable).map((i) => i.id), [11, 3, 2, 1]);
+  const retry = (options: object) => request("POST", "/api/issues/batch", {
+    action: "retry", state: "needs_review", version: before.version, ...options,
+  });
+  for (const options of [
+    { ids: [] }, { all: true, policy: { mode: "lossy" } }, { ids: [1], scope: "all" },
+    { ids: [1], archiveId: "3" },
+  ]) assert.equal((await retry(options)).status, 400);
+  assert.equal((await request("POST", "/api/runs", { scope: "retry" })).status, 400);
+  assert.equal(wake.mock.callCount(), 0);
+  const response = await retry({ ids: [1, 1, 2, 4, 11] });
+  const { id } = response.data as { id: string };
+  assert.deepEqual(response, {
+    status: 202, data: { id, matched: 4, queued: 2, skipped: 2, updated: 0 },
+  });
+  assert.deepEqual(db.prepare("SELECT archive_id FROM retry_targets WHERE run_id=? ORDER BY archive_id")
+    .all(id).map((r) => r.archive_id), ["1", "2"]);
+  assert.equal((await list()).retryable, 1);
+  assert.deepEqual(await retry({ ids: [1, 2, 4] }), {
+    status: 200, data: { id: null, matched: 3, queued: 0, skipped: 3, updated: 0 },
+  });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM runs").get()!.n, 1);
+});
+
+async function queuedRetry(t: TestContext, count: number) {
+  const dir = await mkdtemp(join(tmpdir(), "cbzxl-retry-"));
+  const { db, worker, library, request, config } = fixture(t, {
+    DB_PATH: join(dir, "state.sqlite3"), SCRATCH_DIR: join(dir, "work"), ARCHIVE_STABLE_SECONDS: "0",
+  });
+  const archive = db.prepare(`
+    INSERT INTO archives(id,library_id,path,status,lossy_state,fingerprint,created_at,updated_at)
+      VALUES (?,?,?,'failed','lossy',?,'','')
+  `);
+  for (let i = 0; i < count; i++) {
+    const name = i + ".cbz", path = join(config.source, name);
+    await writeArchive(path, [], name);
+    archive.run(String(i), library.id, name, await hashFile(path));
+    addIssue(db, String(i), "failure", "Retry");
+  }
+  archive.run("unrelated", library.id, "absent.cbz", null);
+  addIssue(db, "unrelated", "another_kind", "Do not touch");
+  await writeArchive(join(config.source, "untracked.cbz"), [], "");
+  const unrelated = db.prepare("SELECT * FROM archives WHERE id='unrelated'").get();
+  const { version, retryable } = (await request("GET", "/api/issues?kind=failure&limit=1")).data as {
+    version: string; retryable: number;
+  };
+  assert.equal(retryable, count);
+  const response = await request("POST", "/api/issues/batch", {
+    action: "retry", state: "needs_review", kind: "failure", version, all: true,
+  });
+  const { id } = response.data as { id: string };
+  assert.deepEqual(response, {
+    status: 202, data: { id, matched: count, updated: 0, queued: count, skipped: 0 },
+  });
+  await worker.close();
+  db.close();
+  const reopened = openDatabase(config.database);
+  const resumed = new Worker(reopened, await prepareDirectories(config), worker.tools);
+  t.after(async () => {
+    await resumed.close();
+    reopened.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  async function run() {
+    await resumed.initialize();
+    resumed.wake();
+    await resumed.idle();
+    assert.equal(reopened.prepare("SELECT count(*) n FROM runs").get()!.n, 1);
+    assert.equal(reopened.prepare("SELECT count(*) n FROM snapshots").get()!.n, 0);
+    assert.deepEqual(reopened.prepare("SELECT * FROM archives WHERE id='unrelated'").get(), unrelated);
+    assert.equal(reopened.prepare("SELECT count(*) n FROM archives WHERE path='untracked.cbz'").get()!.n, 0);
+    return reopened.prepare("SELECT * FROM runs WHERE id=?").get(id)!;
+  }
+  return { db: reopened, run, source: config.source };
+}
+
+test("a batch larger than the queue survives restart as one targeted lossless run", async (t) => {
+  const { db, run } = await queuedRetry(t, 24);
+  const job = await run();
+  assert.equal(job.status, "succeeded");
+  assert.equal(job.scope, "retry");
+  assert.equal(JSON.parse(String(job.policy_json)).mode, "lossless");
+  assert.equal(job.checked, 24);
+  assert.equal(db.prepare("SELECT count(DISTINCT archive_id) n FROM results WHERE mode='lossless'").get()!.n, 24);
+  assert.equal(db.prepare("SELECT count(*) n FROM archives WHERE lossy_state='lossy'").get()!.n, 25);
+  assert.equal(db.prepare("SELECT count(*) n FROM issues WHERE state='needs_review'").get()!.n, 25);
+  assert.equal(db.prepare("SELECT count(*) n FROM review_events").get()!.n, 0);
+});
+
+test("a retry skips changed bytes, a recovered archive and a replacement at the same path", async (t) => {
+  const { db, run, source } = await queuedRetry(t, 4);
+  await rm(join(source, "0.cbz"));
+  await writeArchive(join(source, "0.cbz"), [], "other content");
+  db.exec(`
+    UPDATE archives SET status='optimized' WHERE id='1';
+    UPDATE archives SET status='missing' WHERE id='2';
+    INSERT INTO archives(id,library_id,path,status,created_at,updated_at)
+      SELECT 'replacement',library_id,path,'failed','','' FROM archives WHERE id='2';
+  `);
+  assert.equal((await run()).status, "partial");
+  assert.deepEqual(db.prepare("SELECT archive_id FROM results").all().map((row) => row.archive_id), ["3"]);
+  assert.equal(db.prepare("SELECT status FROM archives WHERE id='replacement'").get()!.status, "failed");
+});
+
+test("a wholly stale retry never falls back to normal discovery", async (t) => {
+  const { db, run } = await queuedRetry(t, 1);
+  db.exec("UPDATE archives SET status='unchanged' WHERE id='0'");
+  assert.equal((await run()).status, "interrupted");
+  assert.equal(db.prepare("SELECT count(*) n FROM results").get()!.n, 0);
 });
 
 test("disabled and offline converted storage prevent retries", async (t) => {

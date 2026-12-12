@@ -82,3 +82,32 @@ export function reviewIssues(
     `).run(state, note, at, ...params).changes);
   });
 }
+
+// These predicates apply to the advertised counts, the submitted selection
+// and the worker's final eligibility check after earlier jobs have drained.
+export const failedArchive = `
+  a.status IN ('failed','deferred','blocked')
+  AND (a.location='source' OR (?=1 AND a.location='converted'))
+  AND a.id NOT IN (SELECT archive_id FROM transfers)
+`;
+
+// A second issue for an archive already in a pending retry must not enqueue
+// a second copy. The worker checks its own targets without this exclusion.
+export const retryableIssue = `
+  i.state='needs_review' AND ${failedArchive}
+  AND a.id NOT IN (
+    SELECT archive_id FROM retry_targets WHERE run_id IN (
+      SELECT id FROM runs WHERE status IN ('queued','running','stopping')
+    )
+    UNION ALL
+    SELECT archive_id FROM runs WHERE scope<>'retry' AND archive_id IS NOT NULL
+      AND status IN ('queued','running','stopping')
+  )
+`;
+
+export function retrySelection(selection: IssueSelection, converted?: string) {
+  return {
+    sql: selection.sql + " AND " + retryableIssue,
+    params: [...selection.params, converted ? 1 : 0],
+  };
+}

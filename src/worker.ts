@@ -16,6 +16,7 @@ import {
   verifyArchive,
   writeArchive,
 } from "./archive.ts";
+import { failedArchive } from "./issues.ts";
 import { legacyProtection } from "./legacy-fingerprints.ts";
 import { convertPage } from "./codec.ts";
 import type { Tools } from "./codec.ts";
@@ -64,6 +65,7 @@ interface Discovered {
   path: string;
   location: Location;
   absolute: string;
+  target?: string;
 }
 type Inspection =
   | { cached: Archive }
@@ -212,12 +214,12 @@ export class Worker {
       try {
         await this.execute(run, this.abort.signal);
         const result = this.db
-          .prepare("SELECT failed FROM runs WHERE id=?")
+          .prepare("SELECT failed,error FROM runs WHERE id=?")
           .get(run.id)!;
         this.db
           .prepare("UPDATE runs SET status=?,finished_at=? WHERE id=?")
           .run(
-            Number(result["failed"]) ? "partial" : "succeeded",
+            Number(result["failed"]) || result.error ? "partial" : "succeeded",
             now(),
             run.id,
           );
@@ -308,6 +310,8 @@ export class Worker {
   }
 
   private index(library: Library, file: Discovered, result: Inspection) {
+    if (file.target && ("cached" in result ? result.cached : result.stored)?.id !== file.target)
+      return;
     if ("cached" in result) return { archive: result.cached, changed: false };
     const { stored, stamp, fingerprint, legacy } = result;
     if (
@@ -336,6 +340,8 @@ export class Worker {
         changed: stored.status === "offline" || !stored.format_counts,
       };
     }
+    // A replacement at the same path is a new generation, outside this retry.
+    if (file.target) return;
     const inherited = inheritedProtection(
       this.db,
       library.id,
@@ -446,6 +452,59 @@ export class Worker {
     return id;
   }
 
+  private retryFiles(run: Run, signal: AbortSignal) {
+    // The original selection is fixed at enqueue. Another run may have
+    // already processed, moved or replaced a target before we were claimed.
+    const files: Discovered[] = [];
+    let requested = 0;
+    const targets = this.db.prepare(`
+      SELECT t.path,t.location,a.id AS target
+      FROM retry_targets t LEFT JOIN archives a
+        ON a.id=t.archive_id AND a.library_id=? AND a.path=t.path
+        AND a.location=t.location AND a.fingerprint IS t.fingerprint
+        AND ${failedArchive}
+      WHERE t.run_id=? ORDER BY t.path,t.location
+    `);
+    for (const row of targets.iterate(run.library_id, this.config.converted ? 1 : 0, run.id)) {
+      signal.throwIfAborted();
+      requested++;
+      if (!row.target) continue;
+      const location = row.location as Location;
+      const path = String(row.path);
+      const root = location === "source" ? this.config.source : this.config.converted;
+      if (!root || !/\.cbz$/i.test(path)) continue;
+      const absolute = join(root, path);
+      if (location === "source" && [this.config.converted, this.config.quarantine]
+        .some((excluded) => excluded && contains(excluded, absolute))) continue;
+      // inspectPath still validates the relative path and every directory.
+      files.push({ path, absolute, location, target: String(row.target) });
+    }
+    this.current!.scan!.found = files.length;
+    return { files, requested };
+  }
+
+  private markMissing(library: Library, seen: Set<string>, blocked: Set<string>) {
+    const markMissing = this.db.prepare(
+      "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
+    );
+    for (const row of this.db
+      .prepare(
+        "SELECT id,path,location FROM archives WHERE library_id=? AND status<>'missing' AND location<>'quarantine'",
+      )
+      .all(library.id)) {
+      const root =
+        row["location"] === "source"
+          ? this.config.source
+          : this.config.converted;
+      if (
+        root &&
+        !seen.has(String(row["id"])) &&
+        !blocked.has(join(root, String(row["path"])))
+      )
+        markMissing.run(now(), row["id"]!);
+    }
+  }
+
   private async execute(run: Run, signal: AbortSignal): Promise<void> {
     const library = activeLibrary(this.db, this.config.source);
     if (
@@ -456,8 +515,11 @@ export class Worker {
       throw new Error("The queued library is no longer active");
     const policy = parsePolicy(JSON.parse(run.policy_json), this.config.effort);
     const blocked = await recoverTransfers(this.db, this.config);
-    const files = await this.discover(signal),
-      seen = new Set<string>();
+    if (run.scope === "retry" && (policy.mode !== "lossless" || !run.archive_id))
+      throw new Error("Invalid retry selection or policy");
+    const retry = run.scope === "retry" ? this.retryFiles(run, signal) : null;
+    const files = retry?.files ?? await this.discover(signal);
+    const seen = new Set<string>();
     const candidates: string[] = [];
     let deferred = 0;
     const progress = this.current!;
@@ -481,14 +543,18 @@ export class Worker {
           const file = batch[j]!;
           if (result.status === "rejected") {
             if (!isInputError(result.reason)) throw result.reason;
+            if (retry && result.reason?.code === "ENOENT") continue;
             seen.add(this.defer(run, file, result.reason));
             deferred++;
             continue;
           }
-          const { archive, changed } = this.index(library, file, result.value);
+          const indexed = this.index(library, file, result.value);
+          if (!indexed) continue;
+          const { archive, changed } = indexed;
           seen.add(archive.id);
-          const eligible = run.archive_id
-            ? archive.id === run.archive_id
+          const target = file.target ?? run.archive_id;
+          const eligible = target
+            ? archive.id === target
             : file.location === "source"
               ? run.scope === "all" ||
                 changed ||
@@ -504,37 +570,26 @@ export class Worker {
     // Let pending status and cancellation requests run before reconciliation.
     await setImmediate();
     signal.throwIfAborted();
+    const skipped = retry ? retry.requested - seen.size : 0;
+    if (retry && !seen.size)
+      throw new Error("No selected archives are still available for retry");
     transaction(this.db, () => {
-      const markMissing = this.db.prepare(
-        "UPDATE archives SET status='missing',updated_at=? WHERE id=?",
-      );
-      for (const row of this.db
-        .prepare(
-          "SELECT id,path,location FROM archives WHERE library_id=? AND status<>'missing' AND location<>'quarantine'",
-        )
-        .all(library.id)) {
-        const root =
-          row["location"] === "source"
-            ? this.config.source
-            : this.config.converted;
-        if (
-          root &&
-          !seen.has(String(row["id"])) &&
-          !blocked.has(join(root, String(row["path"])))
-        )
-          markMissing.run(now(), row["id"]!);
-      }
+      if (!retry) this.markMissing(library, seen, blocked);
+      if (skipped)
+        this.db.prepare("UPDATE runs SET error=? WHERE id=?").run(
+          skipped + " retry targets changed or became unavailable and were skipped.", run.id,
+        );
       this.db
         .prepare("UPDATE runs SET found=? WHERE id=?")
         .run(candidates.length + deferred, run.id);
-      reconcileProtection(this.db, library.id);
+      reconcileProtection(this.db, library.id, retry ? candidates : undefined);
     });
-    const complete = !deferred && !blocked.size;
+    const complete = !retry && !deferred && !blocked.size;
     if (!complete && policy.mode === "lossy")
       throw new Error(
         "Lossy conversion requires a complete scan. Resolve deferred inputs or transfer conflicts first.",
       );
-    if (run.archive_id && !candidates.length && !seen.has(run.archive_id))
+    if (!retry && run.archive_id && !candidates.length && !seen.has(run.archive_id))
       throw new Error(
         "The selected archive is unavailable or has an unresolved transfer",
       );
