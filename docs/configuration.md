@@ -79,6 +79,8 @@ Active work can finish and pending runs stay queued, including across
 restarts. Re-enable the library to resume. Use **Stop** to cancel active
 work or open the run list to cancel a queued job. The queue holds up to 20
 active or pending jobs and the worker processes one archive at a time.
+If another window pauses the library while you edit it, reopen Settings
+to load the new values. A stale name change cannot resume queued jobs.
 
 **Start** uses lossless mode for new, changed or unsuccessful source archives.
 **Settings → Run once** can include all source archives and allows an explicit lossy
@@ -147,8 +149,9 @@ or unsuccessful archives and `all` for every source archive. Omit
 explicit choice and uses the same protections as a manual run.
 
 The server checks on startup and every 15 seconds. A run can start
-within 60 seconds of its scheduled time. It skips occurrences while the
-library is paused or work is queued or running, and never replays a backlog.
+within 60 seconds of its scheduled time. If the library was paused or busy
+at the scheduled time, that occurrence is skipped even if the library
+becomes available before the next check. Missed runs do not accumulate.
 An unavailable or replaced source directory pauses scheduling with an
 error. Verify the mounted directory before saving the schedule again.
 
@@ -174,6 +177,8 @@ CBZXL asks you to select again.
   history, retry and conversion details. Cancelling an individual retry
   keeps your batch selection. A **Transfer conflict** remains visible
   until the pending transfer is cleared, even if conversion succeeded.
+  If a new diagnostic arrives while you are writing a note, check the
+  updated details and submit again. The draft note is preserved.
 
 ## Moving an existing library
 

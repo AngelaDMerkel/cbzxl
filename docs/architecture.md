@@ -113,16 +113,16 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | --- | --- |
 | `GET /health` | Worker readiness, HTTP 503 on a stalled queue or shutdown. |
 | `GET /live` | HTTP process liveness. |
-| `GET /api/overview` | Current/previous run, queue length and library totals. |
+| `GET /api/overview` | Current/previous run, queue length, library totals and a lightweight `issueRevision` change indicator. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
-| `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
+| `GET /api/settings`, `PATCH /api/settings` | Read configuration or update name, enabled state and effort. Both return the library settings and a `scheduleState` snapshot. |
 | `GET /api/schedule`, `PUT /api/schedule` | Read or replace the active library's [recurring schedule](configuration.md#scheduling-runs). Both return `{version, schedule, nextRun, error}`. |
 | `POST /api/runs` | Enqueue `{policy:{mode,effort,distance,threads?},scope,archiveId?}`. Defaults to lossless changed-source processing. |
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
 | `GET /api/issues?state=needs_review` | Accumulated review list, optionally filtered by `kind`. Use `reviewed` for past decisions or `all` for both. |
 | `POST /api/issues/batch` | Retry, review or reopen a [selection of issues](#batch-issue-actions). |
-| `GET /api/issues/:id` | Review item and its paginated decision history. |
+| `GET /api/issues/:id` | Review item, its version and paginated decision history. |
 | `PATCH /api/issues/:id` | Set `reviewed`/`needs_review` with a required `note`; never changes protection. |
 | `GET /api/archives/:id` | Archive evidence, paginated result and page history. |
 
@@ -130,6 +130,19 @@ Add a format at the codec boundary, an independent feature module at the HTTP
 boundary, or a new schema migration at the database boundary. Keep publication
 and permanent protection rules shared rather than duplicating them in routes or
 UI handlers.
+
+### Concurrent edits
+
+Library settings, schedules and individual review items each have a separate
+`version`. The browser sends the version it read with each PATCH or PUT.
+If the stored record changed before submission, the server returns HTTP 409
+without waking the queue, changing the schedule or writing a review event.
+Older API clients can omit the version for unconditional updates.
+
+The editor refreshes untouched forms and keeps local drafts separate from
+incoming snapshots. A scheduler tick updates the next occurrence without
+invalidating a draft. New saves and pauses caused by a changed library root
+invalidate earlier schedule versions.
 
 ### Batch issue actions
 
