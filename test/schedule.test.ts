@@ -11,7 +11,7 @@ import { checkSchedule, getSchedule, nextOccurrence, saveSchedule, startSchedule
 const started = Date.parse("2026-01-01T10:12:13.000Z");
 const hour = 3_600_000;
 const every = { kind: "interval", hours: 2, scope: "all", enabled: true };
-const policy = parsePolicy({ mode: "lossy", distance: 0.7, effort: 4 });
+const policy = parsePolicy({ mode: "lossy", distance: 0.7, effort: 4, threads: 1 });
 const weekly = {
   kind: "weekly" as const, days: [0], time: "02:30", timeZone: "America/New_York",
 };

@@ -108,6 +108,8 @@ export function applicationServer(
   worker: Worker,
   staticDirectory = resolve("dist"),
 ) {
+  const runPolicy = (value: unknown) =>
+    parsePolicy(value, setting<number>(db, "effort", config.effort), config.threads);
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]", ...config.allowedHosts]);
   // A wildcard listen address inside a container is not a public host name.
   if (config.host !== "0.0.0.0" && config.host !== "::") {
@@ -264,13 +266,8 @@ export function applicationServer(
         return;
       }
       if (path === "/api/schedule" && (method === "GET" || method === "PUT")) {
-        if (method === "PUT") {
-          const policy = parsePolicy(
-            input.policy,
-            setting<number>(db, "effort", config.effort),
-          );
-          saveSchedule(db, library, input, policy);
-        }
+        if (method === "PUT")
+          saveSchedule(db, library, input, runPolicy(input.policy));
         send(response, 200, getSchedule(db, library));
         return;
       }
@@ -297,11 +294,7 @@ export function applicationServer(
         return;
       }
       if (method === "POST" && path === "/api/runs") {
-        const policy = parsePolicy(
-          input.policy ?? {},
-          setting<number>(db, "effort", config.effort),
-          config.threads,
-        );
+        const policy = runPolicy(input.policy ?? {});
         const scope = input.scope ?? "changed";
         if (scope !== "changed" && scope !== "all")
           throw new HttpError(400, "scope must be changed or all");

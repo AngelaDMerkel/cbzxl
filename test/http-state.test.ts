@@ -206,7 +206,9 @@ test("scratch preflight requires a writable directory and leaves no probe", asyn
 
 test("the schedule endpoint validates policies and saves one opt-in schedule per library", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-07-01T23:00:00Z") });
-  const { request, db, wake } = fixture(t, { API_TOKEN: "test-token", ENCODER_EFFORT: "6" });
+  const { request, db, wake } = fixture(t, {
+    API_TOKEN: "test-token", ENCODER_EFFORT: "6", CPU_LIMIT: "2",
+  });
   const auth = { authorization: "Bearer test-token" };
   const get = () => request("GET", "/api/schedule", {}, undefined, auth);
   const put = (body: object, extra = {}) =>
@@ -233,11 +235,12 @@ test("the schedule endpoint validates policies and saves one opt-in schedule per
     { time: "25:00" }, { time: "1:15" }, { timeZone: "+02:00" }, { timeZone: "Missing/Zone" },
     { kind: "interval", hours: 0 }, { kind: "interval", hours: 169 }, { kind: "interval", hours: 1.2 },
     { policy: { mode: "lossy", distance: 4 } }, { policy: { effort: 11 } },
+    { policy: { threads: 3 } }, { policy: { threads: 0 } },
   ]) assert.equal((await put({ ...schedule, ...bad })).status, 400, JSON.stringify(bad));
   assert.deepEqual(await get(), saved);
   const interval = {
     kind: "interval", hours: 168, enabled: true, scope: "all",
-    policy: { mode: "lossy", effort: 2, distance: 1 },
+    policy: { mode: "lossy", effort: 2, distance: 1, threads: 1 },
   };
   assert.equal((await put(interval)).status, 200);
   assert.deepEqual(((await get()).data as { schedule: unknown }).schedule, interval);
