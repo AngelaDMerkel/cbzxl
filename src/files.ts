@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   lstat,
   mkdir,
@@ -57,6 +59,57 @@ export async function hashFile(
   }
   return hash.digest("hex");
 }
+const move = promisify(execFile);
+
+// Node's rename overwrites a file which arrives after the last existence
+// check. Use the system's no-clobber move on an adjacent, complete file.
+// GNU mv may exit successfully after skipping a collision. macOS mv -n
+// can race another move, so invoke Darwin's exclusive rename directly via
+// the Python runtime in the Apple Command Line Tools. No shell or scripts
+// from the user's environment are involved.
+export async function renameExclusive(
+  source: string,
+  target: string,
+): Promise<void> {
+  const from = resolve(source);
+  const to = resolve(target);
+  const before = await identity(from);
+  if (String((await stat(dirname(to), { bigint: true })).dev) !== before.dev)
+    throw new Error("Publication must be staged on the destination filesystem");
+  const occupied = await lstat(to).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (occupied) throw new Error("Destination already exists: " + to);
+  const darwin = process.platform === "darwin";
+  const args = darwin
+    ? [
+        "-I",
+        "-S",
+        "-c",
+        `
+import ctypes, os, sys
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+RENAME_EXCL = 4
+if rename(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_EXCL):
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error))
+`,
+      ]
+    : ["-nT"];
+  await move(darwin ? "/usr/bin/python3" : "/bin/mv", [...args, from, to], {
+    env: { LC_ALL: "C" },
+    timeout: 60000,
+    maxBuffer: 16384,
+  });
+  if (await exists(from))
+    throw new Error("Destination already exists or move was skipped: " + to);
+  const after = await identity(to);
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    throw new Error("Published file was replaced during the move: " + to);
+}
+
 export async function syncDirectory(path: string): Promise<void> {
   const handle = await open(path, "r");
   try {
@@ -71,6 +124,20 @@ export async function syncFile(path: string): Promise<void> {
     await handle.sync();
   } finally {
     await handle.close();
+  }
+}
+// Persist the entire path back to the library root. A previous attempt may
+// have created these directories and failed before syncing their parents.
+export async function syncArchivePath(
+  path: string,
+  archivePath: string,
+): Promise<void> {
+  await syncFile(path);
+  const depth = relativePath(archivePath).split("/").length;
+  let current = path;
+  for (let i = 0; i < depth; i++) {
+    current = dirname(current);
+    await syncDirectory(current);
   }
 }
 export async function atomicJson(path: string, value: unknown): Promise<void> {

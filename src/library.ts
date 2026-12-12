@@ -1,3 +1,4 @@
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Policy } from "./config.ts";
@@ -33,6 +34,8 @@ export interface Archive {
 export interface Run {
   id: string;
   library_id: string;
+  library_root: string | null;
+  library_identity: string | null;
   status: string;
   policy_json: string;
   scope: string;
@@ -76,24 +79,20 @@ export interface TransferPayload {
 }
 
 export function activeLibrary(db: DatabaseSync, source: string): Library {
-  let library = db
+  // Callers normally pass the canonical root from prepareDirectories.
+  // Resolve aliases on first registration too, before persisting queued work.
+  const library = db
     .prepare("SELECT * FROM libraries WHERE root_path=?")
     .get(source) as unknown as Library | undefined;
   if (library) return library;
-  const existing = db
-    .prepare("SELECT * FROM libraries")
-    .all() as unknown as Library[];
-  if (existing.length > 1)
-    throw new Error(
-      "SOURCE_DIR must match one imported library; use explicit migration path mappings",
-    );
-  if (existing.length === 1) {
-    db.prepare("UPDATE libraries SET root_path=? WHERE id=?").run(
-      source,
-      existing[0]!.id,
-    );
-    return { ...existing[0]!, root_path: source };
+  if (existsSync(source)) {
+    const canonical = realpathSync.native(source);
+    if (canonical !== source) return activeLibrary(db, canonical);
   }
+  if (db.prepare("SELECT 1 FROM libraries LIMIT 1").get())
+    throw new Error(
+      "SOURCE_DIR does not match a known library. Restore the original path or explicitly remap the library.",
+    );
   const id = randomUUID();
   db.prepare("INSERT INTO libraries(id,name,root_path) VALUES (?,?,?)").run(
     id,
@@ -102,6 +101,40 @@ export function activeLibrary(db: DatabaseSync, source: string): Library {
   );
   return { id, name: "Comics", root_path: source, enabled: 1 };
 }
+export function remapSource(
+  db: DatabaseSync,
+  previous: string,
+  source: string,
+): void {
+  transaction(db, () => {
+    const old = db
+      .prepare("SELECT id FROM libraries WHERE root_path=?")
+      .all(previous);
+    if (
+      old.length !== 1 ||
+      db.prepare("SELECT 1 FROM libraries WHERE root_path=?").get(source)
+    )
+      throw new Error(
+        "Expected one known old root and a new, unused SOURCE_DIR",
+      );
+    if (
+      db.prepare("SELECT 1 FROM transfers LIMIT 1").get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM runs WHERE status IN ('queued','running','stopping') LIMIT 1",
+        )
+        .get()
+    )
+      throw new Error(
+        "Resolve pending transfers and finish or cancel queued work before remapping",
+      );
+    db.prepare("UPDATE libraries SET root_path=? WHERE id=?").run(
+      source,
+      old[0]!["id"]!,
+    );
+  });
+}
+
 export function archiveById(db: DatabaseSync, id: string): Archive | undefined {
   return db.prepare("SELECT * FROM archives WHERE id=?").get(id) as unknown as
     | Archive
@@ -125,13 +158,22 @@ export function inheritedProtection(
   path: string,
   hash: string,
 ): LossyState {
-  const history = db
+  // A second copy discovered in this same scan carries no history of its
+  // own. Only positive evidence follows a fingerprint. A reused path remains
+  // conservative even when its new contents have never been seen.
+  const samePath = db
+    .prepare("SELECT lossy_state FROM archives WHERE library_id=? AND path=?")
+    .all(library, path);
+  const sameContent = db
     .prepare(
-      "SELECT lossy_state FROM archives WHERE library_id=? AND (path=? OR fingerprint=?)",
+      "SELECT lossy_state FROM archives WHERE fingerprint=? AND library_id=? AND lossy_state IN ('lossy','unknown')",
     )
-    .all(library, path, hash);
-  if (history.some((row) => row["lossy_state"] === "lossy")) return "lossy";
-  if (history.length) return "unknown";
+    .all(hash, library);
+  if (
+    [...samePath, ...sameContent].some((row) => row["lossy_state"] === "lossy")
+  )
+    return "lossy";
+  if (samePath.length || sameContent.length) return "unknown";
   const orphan = db
     .prepare(
       "SELECT 1 FROM results r LEFT JOIN runs j ON j.id=r.run_id WHERE r.path=? AND (j.library_id=? OR j.library_id IS NULL) LIMIT 1",
@@ -251,6 +293,15 @@ export function recordOutcome(
       outcome.error,
     );
 }
+// Directory mtime and ctime change whenever a book is added or replaced.
+// Use the device and inode as strings so wide filesystem IDs stay exact.
+function directoryIdentity(root: string): string {
+  const stat = lstatSync(root, { bigint: true });
+  if (!stat.isDirectory() || realpathSync.native(root) !== root)
+    throw new Error("The source directory is unavailable or has moved");
+  return stat.dev + ":" + stat.ino;
+}
+
 export function enqueue(
   db: DatabaseSync,
   library: Library,
@@ -258,41 +309,65 @@ export function enqueue(
   scope: string,
   path: string | null = null,
 ): string {
-  if (!library.enabled) throw new Error("The library is disabled");
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM libraries WHERE id=? AND root_path=? AND enabled=1",
+      )
+      .get(library.id, library.root_path)
+  )
+    throw new Error("The library is disabled or has moved");
   if (!["changed", "all"].includes(scope))
     throw new Error("scope must be changed or all");
   const queued = Number(
     db
       .prepare(
-        "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running')",
+        "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
       )
       .get()!["n"],
   );
   if (queued >= 20) throw new Error("The job queue is full");
   const id = randomUUID();
   db.prepare(
-    "INSERT INTO runs(id,library_id,source,status,policy_json,scope,archive_id,queued_at) VALUES (?,?,'manual','queued',?,?,?,?)",
-  ).run(id, library.id, json(policy), scope, path, now());
+    `INSERT INTO runs(id,library_id,library_root,library_identity,source,status,
+      policy_json,scope,archive_id,queued_at) VALUES (?,?,?,?,'manual','queued',?,?,?,?)`,
+  ).run(
+    id, library.id, library.root_path, directoryIdentity(library.root_path),
+    json(policy), scope, path, now(),
+  );
   return id;
 }
-export function nextRun(db: DatabaseSync): Run | undefined {
+export function nextRun(db: DatabaseSync, root: string): Run | undefined {
   return transaction(db, () => {
-    const run = db
-      .prepare(
-        "SELECT * FROM runs WHERE status='queued' ORDER BY queued_at,id LIMIT 1",
-      )
-      .get() as unknown as Run | undefined;
-    if (run)
+    const pending = db.prepare(`
+      SELECT r.* FROM runs r JOIN libraries l ON r.library_id=l.id
+      WHERE r.status='queued' AND l.enabled=1 AND l.root_path=?
+      ORDER BY r.queued_at,r.id LIMIT 1
+    `);
+    while (true) {
+      const run = pending.get(root) as unknown as Run | undefined;
+      if (!run) return;
+      if (run.library_root !== root || run.library_identity !== directoryIdentity(root)) {
+        db.prepare(
+          "UPDATE runs SET status='interrupted',finished_at=?,error=? WHERE id=?",
+        ).run(
+          now(),
+          "The source directory changed. Verify the mounted library and submit a new run.",
+          run.id,
+        );
+        continue;
+      }
       db.prepare(
         "UPDATE runs SET status='running',started_at=? WHERE id=?",
       ).run(now(), run.id);
-    return run;
+      return run;
+    }
   });
 }
 export function totals(db: DatabaseSync, library: string) {
   const counts = db
     .prepare(
-      "SELECT count(*) AS archives,coalesce(sum(size),0) AS currentBytes,coalesce(sum(CASE WHEN converted_pages>0 THEN 1 ELSE 0 END),0) AS optimizedArchives,coalesce(sum(converted_pages),0) AS optimizedPages,sum(CASE WHEN format_counts IS NULL THEN 1 ELSE 0 END) AS unknownFormats FROM archives WHERE library_id=? AND location<>'quarantine' AND status<>'missing'",
+      "SELECT count(*) AS archives,coalesce(sum(size),0) AS currentBytes,coalesce(sum(CASE WHEN converted_pages>0 THEN 1 ELSE 0 END),0) AS optimizedArchives,coalesce(sum(converted_pages),0) AS optimizedPages,sum(CASE WHEN format_counts IS NULL THEN 1 ELSE 0 END) AS unknownFormats FROM archives WHERE library_id=? AND location<>'quarantine' AND status NOT IN ('missing','offline')",
     )
     .get(library)!;
   const saved = Number(
@@ -324,7 +399,7 @@ export function snapshot(db: DatabaseSync, library: string): void {
     formats: Formats = {};
   for (const row of db
     .prepare(
-      "SELECT format_counts FROM archives WHERE library_id=? AND location<>'quarantine' AND status<>'missing' AND format_counts IS NOT NULL",
+      "SELECT format_counts FROM archives WHERE library_id=? AND location<>'quarantine' AND status NOT IN ('missing','offline') AND format_counts IS NOT NULL",
     )
     .iterate(library)) {
     for (const [format, count] of Object.entries(

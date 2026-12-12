@@ -17,3 +17,7 @@ target
 frontend
 legacy
 tests
+**/*.env
+**/.env
+**/.env.*
+!/.env.example

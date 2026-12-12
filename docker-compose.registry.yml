@@ -1,0 +1,10 @@
+# Compose v2.24.4+. Require explicit matching versions or immutable digests.
+services:
+  cbzxl:
+    build: !reset null
+    image: ${CBZXL_IMAGE:?Set CBZXL_IMAGE to a verified release reference}
+    pull_policy: always
+  migrate:
+    build: !reset null
+    image: ${CBZXL_MIGRATE_IMAGE:?Set CBZXL_MIGRATE_IMAGE to the matching migration reference}
+    pull_policy: always

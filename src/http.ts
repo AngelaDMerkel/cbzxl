@@ -14,7 +14,7 @@ import {
 } from "./library.ts";
 import { numberSetting, parsePolicy } from "./config.ts";
 import type { Config } from "./config.ts";
-import { json, now, setting } from "./database.ts";
+import { json, now, setting, transaction } from "./database.ts";
 import type { Worker } from "./worker.ts";
 
 class HttpError extends Error {
@@ -89,12 +89,30 @@ function text(value: unknown, name: string, max: number): string {
   return value.trim();
 }
 
+const issueQuery = `
+  SELECT i.*,a.path,a.location,a.status,a.lossy_state
+  FROM issues i LEFT JOIN archives a ON a.id=i.archive_id
+  WHERE (a.library_id=? OR i.archive_id IS NULL)
+`;
+
+function offline(config: Config, location: unknown, status: unknown) {
+  return status === "offline" ||
+    (location === "converted" && !config.converted) ||
+    (location === "quarantine" && !config.quarantine);
+}
+
 export function applicationServer(
   db: DatabaseSync,
   config: Config,
   worker: Worker,
   staticDirectory = resolve("dist"),
 ) {
+  const hosts = new Set(["127.0.0.1", "localhost", "[::1]", ...config.allowedHosts]);
+  // A wildcard listen address inside a container is not a public host name.
+  if (config.host !== "0.0.0.0" && config.host !== "::") {
+    const bind = config.host.includes(":") ? "[" + config.host + "]" : config.host;
+    hosts.add(new URL("http://" + bind).hostname);
+  }
   return createServer(async (request, response) => {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
@@ -104,14 +122,15 @@ export function applicationServer(
     );
     try {
       const host = request.headers.host ?? "";
-      if (!host || /[\s/\\]/.test(host))
+      if (!host || /[\s/\\@?#%]/.test(host) || !URL.canParse("http://" + host))
         throw new HttpError(400, "Invalid host");
-      const url = new URL(request.url ?? "/", "http://" + host);
-      if (
-        ["127.0.0.1", "localhost", "::1"].includes(config.host) &&
-        !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
-      )
+      const base = new URL("http://" + host);
+      if (!hosts.has(base.hostname))
         throw new HttpError(403, "Host is not allowed");
+      const target = request.url ?? "/";
+      if (!target.startsWith("/") || /^\/[/\\]/.test(target))
+        throw new HttpError(400, "Invalid request target");
+      const url = new URL(target, base);
       if (request.headers.origin) {
         let origin: URL;
         try {
@@ -120,15 +139,20 @@ export function applicationServer(
           throw new HttpError(403, "Origin is not allowed");
         }
         if (
-          origin.host !== host ||
+          origin.host !== host.toLowerCase() ||
           !["http:", "https:"].includes(origin.protocol)
         )
           throw new HttpError(403, "Origin is not allowed");
       }
       const method = request.method ?? "GET",
         path = url.pathname;
+      if (method === "GET" && path === "/live") {
+        send(response, 200, { status: "alive" });
+        return;
+      }
       if (method === "GET" && path === "/health") {
-        send(response, 200, { status: "ready" });
+        if (worker.unavailable) send(response, 503, { status: "unavailable" });
+        else send(response, 200, { status: "ready" });
         return;
       }
       if (!path.startsWith("/api/")) {
@@ -160,10 +184,12 @@ export function applicationServer(
       }
       if (!authorized(request, config.token))
         throw new HttpError(401, "API token required");
-      const library = activeLibrary(db, config.source);
       const input = ["POST", "PATCH", "DELETE"].includes(method)
         ? await body(request)
         : {};
+      // Re-read after the final await. A concurrent settings change can finish
+      // while a POST body is still arriving.
+      const library = activeLibrary(db, config.source);
       if (method === "GET" && path === "/api/overview") {
         const current =
           db
@@ -187,6 +213,9 @@ export function applicationServer(
         send(response, 200, {
           library,
           totals: totals(db, library.id),
+          snapshotId: db.prepare(
+            "SELECT id FROM snapshots WHERE library_id=? AND recorded_at<=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
+          ).get(library.id, now())?.id ?? null,
           current,
           previous,
           queued,
@@ -203,16 +232,27 @@ export function applicationServer(
           3650,
           "days",
         );
-        const since = new Date(Date.now() - days * 86400000).toISOString();
-        // Keep the last genuine measurement per day; do not invent points for missing dates.
+        const end = Date.now();
+        const since = new Date(end - days * 86400000).toISOString();
+        const until = new Date(end).toISOString();
+        // Imported snapshots can arrive out of order. Rank genuine UTC
+        // measurements by time, using insertion order only to break ties.
         const points = db
-          .prepare(
-            "SELECT * FROM snapshots WHERE library_id=? AND recorded_at>=? AND id IN (SELECT max(id) FROM snapshots WHERE library_id=? AND recorded_at>=? GROUP BY substr(recorded_at,1,10)) ORDER BY recorded_at",
-          )
-          .all(library.id, since, library.id, since);
+          .prepare(`
+            WITH ranked AS (
+              SELECT id, row_number() OVER (
+                PARTITION BY substr(recorded_at,1,10)
+                ORDER BY recorded_at DESC,id DESC
+              ) AS rank FROM snapshots
+              WHERE library_id=? AND recorded_at BETWEEN ? AND ?
+            )
+            SELECT s.* FROM ranked JOIN snapshots s USING(id)
+            WHERE rank=1 ORDER BY s.recorded_at
+          `)
+          .all(library.id, since, until);
         send(response, 200, {
           since,
-          until: now(),
+          until,
           points: points.map((point) => ({
             ...point,
             formats: point["formats_json"]
@@ -240,6 +280,7 @@ export function applicationServer(
         if (typeof input.enabled !== "boolean")
           throw new HttpError(400, "enabled must be a boolean");
         updateSettings(db, library, name, input.enabled, effort);
+        if (input.enabled && !library.enabled) worker.wake();
         send(response, 200, { ok: true });
         return;
       }
@@ -259,6 +300,7 @@ export function applicationServer(
             !archive ||
             archive.library_id !== library.id ||
             archive.location === "quarantine" ||
+            offline(config, archive.location, archive.status) ||
             archive.status === "missing"
           )
             throw new HttpError(409, "Archive is not available for processing");
@@ -327,26 +369,53 @@ export function applicationServer(
         send(response, 200, {
           items: db
             .prepare(
-              "SELECT i.*,a.path,a.location,a.status,a.lossy_state FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE (a.library_id=? OR i.archive_id IS NULL) AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
+              issueQuery + " AND (?='all' OR i.state=?) ORDER BY i.created_at DESC,i.id DESC LIMIT ? OFFSET ?",
             )
-            .all(library.id, state, state, limit, offset),
+            .all(library.id, state, state, limit, offset)
+            .map((issue) => ({
+              ...issue,
+              offline: offline(config, issue.location, issue.status),
+            })),
         });
         return;
       }
       match = path.match(/^\/api\/issues\/(\d+)$/);
-      if (method === "PATCH" && match) {
-        const issue = db
-          .prepare(
-            "SELECT i.id FROM issues i LEFT JOIN archives a ON a.id=i.archive_id WHERE i.id=? AND (a.library_id=? OR i.archive_id IS NULL)",
-          )
-          .get(match[1]!, library.id);
+      if ((method === "GET" || method === "PATCH") && match) {
+        const id = match[1]!;
+        const issue = db.prepare(issueQuery + " AND i.id=?").get(library.id, id);
         if (!issue) throw new HttpError(404, "Issue not found");
-        if (input.state !== "reviewed" && input.state !== "needs_review")
+        if (method === "GET") {
+          const { limit, offset } = page(url);
+          const events = db.prepare(
+            "SELECT * FROM review_events WHERE issue_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+          ).all(id, limit, offset);
+          send(response, 200, {
+            issue: { ...issue, offline: offline(config, issue.location, issue.status) },
+            events,
+          });
+          return;
+        }
+        const state = input.state;
+        if (state !== "reviewed" && state !== "needs_review")
           throw new HttpError(400, "state must be reviewed or needs_review");
         const note = text(input.note, "Review note", 4000);
-        db.prepare(
-          "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
-        ).run(input.state, note, now(), match[1]!);
+        const at = now();
+        transaction(db, () => {
+          // Preserve a pre-upgrade or imported note before the first edit.
+          db.prepare(`
+            INSERT INTO review_events(issue_id,state,note,created_at)
+            SELECT id,state,note,updated_at FROM issues
+            WHERE id=? AND note<>'' AND NOT EXISTS (
+              SELECT 1 FROM review_events WHERE issue_id=issues.id
+            )
+          `).run(id);
+          db.prepare(
+            "INSERT INTO review_events(issue_id,state,note,created_at) VALUES (?,?,?,?)",
+          ).run(id, state, note, at);
+          db.prepare(
+            "UPDATE issues SET state=?,note=?,updated_at=? WHERE id=?",
+          ).run(state, note, at, id);
+        });
         send(response, 200, { ok: true });
         return;
       }
@@ -357,7 +426,15 @@ export function applicationServer(
           throw new HttpError(404, "Archive not found");
         const { limit, offset } = page(url);
         send(response, 200, {
-          archive,
+          archive: {
+            ...archive,
+            offline: offline(config, archive.location, archive.status),
+            lastReplacement: db.prepare(`
+              SELECT created_at,mode FROM results
+              WHERE archive_id=? AND outcome='optimized'
+              ORDER BY created_at DESC,id DESC LIMIT 1
+            `).get(archive.id) ?? null,
+          },
           results: db
             .prepare(
               "SELECT * FROM results WHERE archive_id=? ORDER BY id DESC LIMIT ? OFFSET ?",

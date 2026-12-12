@@ -1,9 +1,9 @@
 # Container operations
 
-The app image contains Node, two small ZIP packages, ImageMagick, libjxl tools,
-and the compiled browser assets. The migration image contains Node and the
-standalone migration modules; it does not start the web server or worker.
-Both run as a numeric non-root user by default.
+The app image includes Node, ZIP and legacy hashing packages, ImageMagick,
+libjxl tools and the built browser assets. The separate one-shot migration
+image includes Node and standalone import modules. Both images run as the
+non-root Node user by default. Compose uses the configured numeric IDs.
 
 ## Directories
 
@@ -23,8 +23,23 @@ root, or explicitly add mounts for your alternate container paths.
 
 Scratch space must be separate from library directories, on a filesystem with
 room for extracted pages and candidate output. Publication copies a verified
-candidate to the destination filesystem before an atomic replacement or
-no-overwrite link, so source and destination can be on different filesystems.
+candidate beside its destination and moves it into place without
+overwriting an occupied name. No hard links are required.
+The original stays in a private directory until publication and history
+are durable. An in-place archive name may be briefly absent while CBZXL
+verifies the displaced original. Source and destination may use different
+filesystems. Preserve hidden `.cbzxl-*` entries during recovery.
+See [publication ordering](architecture.md#publishing-and-recovering-an-archive).
+
+### Uploads over SMB
+
+The library can receive SMB uploads while the app runs. To keep a paused
+upload out of discovery, upload under a temporary suffix such as `.part`
+and rename the completed file to `.cbz`. If the client writes final names
+directly, `ARCHIVE_STABLE_SECONDS` defers recently changed files. An idle
+interval alone cannot prove a transfer has finished. Keep the SQLite
+database on a local filesystem with reliable locking. The library needs
+working moves, stable file identities and file and directory syncing.
 
 ## Start, stop, and update
 
@@ -47,7 +62,7 @@ cannot acquire new privileges. Compose limits CPU, memory, and process count;
 them. The default values are 2048 MB and 3 GB respectively.
 
 `PORT` selects the host loopback port. To expose the service, configure your
-reverse proxy and `API_TOKEN`; do not expose an unauthenticated instance to
+reverse proxy, `ALLOWED_HOSTS` and `API_TOKEN`. Never expose an unauthenticated instance to
 untrusted clients. Browser tokens are held in memory and requested again after
 a reload. API clients use `Authorization: Bearer TOKEN`.
 
@@ -56,6 +71,35 @@ stopped. SQLite WAL and SHM files belong to the database; copying only a live
 main file is not a consistent backup. Restore the database and library together
 to preserve conversion history and lossy protection. Do not delete transfer
 records to bypass a recovery conflict.
+
+The migrator gets only its database and source paths from Compose, with no
+network access. Its memory cap defaults to 2 GB (`MIGRATION_MEMORY`).
+Use `/health` for readiness and `/live` for process liveness.
+
+## Pull verified images
+
+Use this option only after a matching pair of v6 indexes has been published
+and verified. Until then, build locally. Pin existing v5 deployments to a
+known v5 digest and follow the [upgrade guide](migration.md#upgrade-the-v5-compose-named-volume)
+before switching major versions. Do not reuse the old Compose file.
+
+Set `CBZXL_IMAGE` and `CBZXL_MIGRATE_IMAGE` in `.env` to the matched app
+and migrator references recorded in the promotion job summary. Prefer
+`ghcr.io/angeladmerkel/cbzxl@sha256:…` and
+`ghcr.io/angeladmerkel/cbzxl-migrate@sha256:…`.
+Use Docker Compose v2.24.4 or newer. The registry overlay removes local
+builds and requires both references.
+
+```sh
+export COMPOSE_FILE=docker-compose.yml:docker-compose.registry.yml
+docker compose --profile migration pull
+docker compose up --no-build -d --wait cbzxl
+```
+
+For upgrades, perform the migration before starting the app. Use that same
+`COMPOSE_FILE` and omit `--build` from the migration commands. Keep both
+previous references, the stopped database and the corresponding library
+backup together for rollback.
 
 ## Build and verify
 
@@ -66,9 +110,48 @@ docker build -t cbzxl:local .
 docker build -f Dockerfile.migrate -t cbzxl-migrate:local .
 node test/app-container.ts cbzxl:local
 node test/migration-container.ts cbzxl-migrate:local
+node test/compose-container.ts cbzxl:local cbzxl-migrate:local
+bash test/publication.sh
 ```
 
 The smoke scripts require Node 24 and Docker on the host. They bind only freshly
 created synthetic fixtures, run as the invoking user, and remove their containers
-and test directories. CI validates both supported CPU architectures. This
-repository's workflow builds and tests images; it does not publish registry tags.
+and test directories. The offline publication test exercises promotion
+policy and registry responses with command doubles.
+
+## Releasing both images
+
+- PRs, scheduled checks and manual runs validate without publishing. Every
+  native Ubuntu AMD64 and ARM64 job builds both images, checks real conversion
+  and a Compose v5 upgrade and scans the tested archives. The AMD64 job also
+  runs the authenticated Chromium test and a pnpm advisory check.
+- Each run keeps Trivy JSON reports and CycloneDX SBOMs in the per-platform
+  reports artifacts for 30 days. Review unfixed distribution advisories there.
+  High and critical findings with listed fixes block publication. The weekly
+  build refreshes OS packages. Review Dependabot PRs, the scanner and linter
+  digest pins and upstream advisories weekly.
+- Protected main pushes publish a full `sha-<commit>` pair. Only the current
+  main head can update `dev`. A published GitHub Release must reference a
+  protected tag on main history matching the package version, optionally
+  prefixed with `v`. Mark prereleases accordingly. Release images use the
+  numeric package version including any prerelease suffix. Existing immutable
+  tags cannot be redirected to different digests.
+- The publisher checks archive checksums, image IDs, platform and OCI labels,
+  pushes unique staging tags and verifies each index against both platform
+  digests. It creates provenance attestations. A fresh anonymous pull and
+  smoke test on both platforms must pass before promotion.
+- For a first publication, confirm this repository has Actions write access
+  to both packages. New packages can initially be private. If anonymous pulls
+  fail, inspect visibility and linkage for each package, make the intended
+  package public and rerun the failed jobs on the same run. Preserve the
+  staging tags and all referenced digests. See [GitHub Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+- Leave the repository variable `CBZXL_PROMOTE_MAJOR` unset through the v5
+  transition. Set it to `6` only after rehearsing upgrade and rollback and
+  communicating the breaking changes. Thereafter only the latest stable
+  GitHub Release in that major can update `stable` and `latest`. Record the
+  two immutable digests and previous rollback pair in the release notes.
+  A failed promotion attempts to restore previous moving tags after checking
+  their current digests. First-time aliases have no previous digest, and a
+  concurrent update may prevent rollback. Inspect the promotion summary,
+  verify both references and retry failed jobs with the same tested indexes.
+  Stale retries stop if the aliases are partially updated.

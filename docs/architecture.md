@@ -1,15 +1,17 @@
 # Architecture
 
 CBZXL is one Node 24 process with native HTTP and SQLite, a sequential async
-worker, and browser-native TypeScript. The two runtime packages read and write
-ZIP archives. ImageMagick prepares and verifies pixels; libjxl performs encoding
-and decoding. The browser bundle has no runtime dependencies.
+worker, and browser-native TypeScript. Yauzl and yazl read and write ZIP
+archives. The legacy matcher uses @noble/hashes for BLAKE2b and BLAKE3.
+ImageMagick prepares and verifies pixels. Libjxl encodes and decodes pages.
+The browser bundle has no runtime dependencies.
 
 | Module | Responsibility |
 | --- | --- |
 | `config.ts`, `files.ts` | Environment validation, path boundaries, file identities, hashes, durable writes. |
 | `database.ts`, `schema.sql` | Exclusive ownership, transactions, schema and integrity checks. |
 | `library.ts` | Job queue, archive identity/history, review records, totals, dated snapshots. |
+| `legacy-fingerprints.ts` | Match Python and Rust ZIP signatures across moves. |
 | `archive.ts` | ZIP paths, resource limits, CRC checks, reconstruction and byte verification. |
 | `codec.ts` | Supported format adapters, bounded child processes, lossless/colour verification. |
 | `worker.ts` | Discovery, policy enforcement, cancellation and orchestration. |
@@ -20,36 +22,63 @@ and decoding. The browser bundle has no runtime dependencies.
 
 ## Conversion and recovery
 
-Discovery records file identity and SHA-256. A private workspace receives flat
-temporary files so archive paths cannot escape it. Each ZIP entry is size/CRC
-checked; unsafe paths, duplicates, and special-file entries are rejected.
+Discovery records file identity and computes SHA-256 for eligible archives.
+Extraction uses flat temporary names inside a private workspace. The reader
+checks each ZIP entry's size and CRC and rejects unsafe paths, duplicates and
+special files.
 
-JPEG lossless output must reconstruct the original JPEG bytes exactly. Other
-accepted lossless output must decode to the same oriented 16-bit RGBA pixels
-and ICC profile. TIFF/BMP preparation is checked separately before encoding.
-Accepted lossy output must decode, retain dimensions/orientation and colour
-profile, and satisfy both page and final-archive size checks. Existing JPEG XL
-and unsupported entries are never passed to the encoder.
+Lossless JPEG conversion must reconstruct the original JPEG bytes exactly.
+Other lossless conversions must reproduce the oriented 16-bit RGBA pixels and
+ICC profile. CBZXL checks the prepared TIFF/BMP pixels before encoding and
+requires the decoder to write a fresh file at a separate path. Lossy output
+must decode and pass the dimension, orientation and colour profile checks.
+Each converted page and the rebuilt archive must be smaller. Existing JPEG XL
+and unsupported entries never go to the encoder.
 
-A transfer intent stores the complete accepted result, page history, source
-identity/hash, destination hash, and staging identity before a source can be
-removed. Staging is adjacent to the destination and fsynced. In-place output is
-renamed atomically; separate routing uses a no-overwrite link. Publication is
-verified again and the directory synced. The exact source identity and contents
-must still match before deletion. Final history and counters commit together
-with removal of the transfer intent, so recovery counts the result once.
+### Publishing and recovering an archive
 
-Recovery refuses unrelated or changed destinations, changed sources, and paths
-outside the configured roots. Conflicting transfers remain durable, produce
-attention items, and exclude their paths from fresh processing. Temporary
-workspaces carrying the application's ownership marker are reclaimed at startup;
-unrecognized directories are not removed.
+1. CBZXL copies verified output to a hidden staging file beside its destination,
+   syncs it and verifies its hash. A SQLite transfer record reserves the
+   destination and stores the source and staging identities, both hashes,
+   the intended result and page history.
+2. Both routes use a private, recorded directory beside the source to hold
+   the original. The worker checks the displaced file's identity and hash.
+   A same-filesystem move publishes the complete staged file. Linux uses
+   GNU `mv -nT`. Native macOS uses `renamex_np` with `RENAME_EXCL`.
+   The worker checks that the move consumed staging and that the destination
+   is the expected file. This protocol does not require hard links.
+
+   - **In place.** The worker moves the original to private storage, then
+     moves the staged output into place. The archive name is briefly absent
+     while CBZXL verifies the displaced original. A file arriving at that
+     name prevents publication and survives the conflict.
+   - **Converted or quarantine directory.** CBZXL publishes the output first.
+     It syncs and verifies the destination and checks it again after hashing
+     the source, before moving the original. The source and destination can
+     reside on separate filesystems.
+
+3. The worker syncs the destination file and its parent directories through
+   the configured root on every publication or recovery. It verifies the
+   published file and commits history, counters and the transfer's
+   `committed` state together. The worker keeps the original open until it
+   checks the destination after cleanup. If it detects a concurrent upload
+   at that point, it recovers the old bytes to private storage for review.
+   If cleanup stops, the next recovery resumes without counting the result again.
+
+Startup and each run retry pending transfers. Unexpected files, changed
+identities, unavailable roots or sync failures can block a transfer. CBZXL
+records an issue and excludes both paths from new work. Preserve the database
+and hidden `.cbzxl-*` files and directories while resolving a conflict.
+The scratch cleanup at startup removes only marked application workspaces.
 
 ## Durable evidence
 
 Accepted lossy or uncertain history is a separate archive protection state.
 After discovery, matching fingerprints share the strongest recorded protection
-before conversion starts, including evidence imported without a fingerprint.
+before conversion starts. A new path matching an unresolved, same-library
+import by size alone stays protected as uncertain if no usable signature
+exists. This can conservatively block an unrelated book of the same size.
+Two new duplicates alone do not establish uncertain history.
 Policy changes and review notes do not reset it. Replaced path generations
 inherit conservative protection. Failed attempts and rejected candidates do not
 establish accepted lossy history. The initial UI deliberately has no override
@@ -57,8 +86,8 @@ for this protection.
 
 Issues accumulate until explicitly reviewed with a note. A successful retry
 does not dismiss them. Imported reviews are historical context and require a new
-review. Snapshots preserve genuine measurement dates; daily chart aggregation
-chooses a recorded point rather than manufacturing interpolated inventory.
+review. New review and reopen events retain every note. Incomplete scans
+do not publish snapshots. Daily aggregation picks the last measured time in UTC.
 
 ## API
 
@@ -68,7 +97,8 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 
 | Method/path | Purpose |
 | --- | --- |
-| `GET /health` | Process readiness; no library details. |
+| `GET /health` | Worker readiness, HTTP 503 on a stalled queue or shutdown. |
+| `GET /live` | HTTP process liveness. |
 | `GET /api/overview` | Current/previous run, queue length and library totals. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
 | `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
@@ -76,6 +106,7 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
 | `GET /api/issues?state=needs_review` | Accumulated review list; `all` includes reviewed records. |
+| `GET /api/issues/:id` | Review item and its paginated decision history. |
 | `PATCH /api/issues/:id` | Set `reviewed`/`needs_review` with a required `note`; never changes protection. |
 | `GET /api/archives/:id` | Archive evidence, paginated result and page history. |
 

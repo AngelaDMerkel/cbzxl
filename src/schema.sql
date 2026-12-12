@@ -17,7 +17,8 @@ CREATE TABLE archives(
  CHECK(lossy_state IN ('unprocessed','lossless','lossy','unknown'))
 ) STRICT;
 CREATE TABLE runs(
- id TEXT PRIMARY KEY, library_id TEXT REFERENCES libraries(id),
+ id TEXT PRIMARY KEY, library_id TEXT REFERENCES libraries(id), library_root TEXT,
+ library_identity TEXT,
  source TEXT NOT NULL, status TEXT NOT NULL, policy_json TEXT NOT NULL,
  scope TEXT NOT NULL DEFAULT 'changed', archive_id TEXT REFERENCES archives(id),
  queued_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,

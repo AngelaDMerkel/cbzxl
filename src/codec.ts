@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 import { ArchiveError, imageFormat } from "./archive.ts";
 import type { ArchiveEntry } from "./archive.ts";
 import type { Config, Policy } from "./config.ts";
-import { hashFile } from "./files.ts";
+import { hashFile, identity } from "./files.ts";
 
 export interface Tools {
   encoder: string;
@@ -45,7 +45,9 @@ async function command(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
+        PATH: process.env.PATH,
+        LC_ALL: "C",
+        TMPDIR: config.scratch,
         MAGICK_TEMPORARY_PATH: config.scratch,
         MAGICK_THREAD_LIMIT: String(config.threads),
         OMP_NUM_THREADS: String(config.threads),
@@ -146,12 +148,14 @@ async function info(
     tools.imagemagick === "magick"
       ? [
           "identify",
+          ...imageArgs(config),
           "-ping",
           "-format",
           "%w|%h|%z|%[colorspace]|%[orientation]|%[profiles]\n",
           path,
         ]
       : [
+          ...imageArgs(config),
           "-ping",
           path,
           "-format",
@@ -286,9 +290,11 @@ export async function convertPage(
       },
     };
   }
+  // Never let a stale or prepared PNG satisfy a decode that wrote no file.
+  const attempt = output + "." + randomUUID();
   let input = entry.path;
   if (entry.format === "TIFF" || entry.format === "BMP") {
-    input = output + ".png";
+    input = attempt + ".prepared.png";
     // Explicit RGBA PNG avoids palette conversion rounding 16-bit transparency.
     await command(
       tools.imagemagick,
@@ -347,9 +353,20 @@ export async function convertPage(
   if (imageFormat(header) !== "JPEG XL")
     throw new ArchiveError("verification", "Encoder output is not JPEG XL");
   const decoded =
-    output +
+    attempt + ".decoded" +
     (entry.format === "JPEG" && policy.mode === "lossless" ? ".jpg" : ".png");
-  await command(tools.decoder, [output, decoded, "--quiet"], config, signal);
+  await command(
+    tools.decoder,
+    [output, decoded, "--num_threads=" + config.threads, "--quiet"],
+    config,
+    signal,
+  );
+  const decodedInfoFile = await identity(decoded).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!decodedInfoFile?.size)
+    throw new ArchiveError("verification", "Decoder produced no image");
   if (entry.format === "JPEG" && policy.mode === "lossless") {
     if ((await hashFile(decoded, signal)) !== entry.hash)
       throw new ArchiveError(

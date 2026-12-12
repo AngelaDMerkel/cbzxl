@@ -1,6 +1,8 @@
 import { availableParallelism } from "node:os";
-import { resolve, relative, isAbsolute, sep } from "node:path";
-import { access, mkdir, realpath, stat } from "node:fs/promises";
+import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
+import { syncDirectory } from "./files.ts";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, open, realpath, stat, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 
 export interface Config {
@@ -10,6 +12,7 @@ export interface Config {
   database: string;
   scratch: string;
   host: string;
+  allowedHosts: string[];
   port: number;
   token?: string;
   threads: number;
@@ -39,6 +42,19 @@ export function numberSetting(
   return result;
 }
 
+function allowedHosts(value?: string): string[] {
+  if (!value?.trim()) return [];
+  return value.split(",").map((item) => {
+    const host = item.trim().toLowerCase();
+    if (
+      !/^(?:[a-z0-9_.-]+|\[[0-9a-f:.]+\])$/.test(host) ||
+      !URL.canParse("http://" + host)
+    )
+      throw new Error("ALLOWED_HOSTS must contain hostnames or IPs without ports");
+    return new URL("http://" + host).hostname;
+  });
+}
+
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   const optionalPath = (key: string) =>
     env[key]?.trim() ? resolve(env[key]!.trim()) : undefined;
@@ -49,6 +65,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     database: resolve(env.DB_PATH?.trim() || "./data/cbzxl.sqlite3"),
     scratch: resolve(env.SCRATCH_DIR?.trim() || "./data/work"),
     host: env.HOST?.trim() || "127.0.0.1",
+    allowedHosts: allowedHosts(env.ALLOWED_HOSTS),
     port: numberSetting(env.PORT, 5000, 1, 65535, "PORT"),
     token: env.API_TOKEN?.trim() || undefined,
     threads: numberSetting(
@@ -106,8 +123,17 @@ export async function prepareDirectories(config: Config): Promise<Config> {
     throw new Error("SOURCE_DIR must be a directory");
   await access(config.source, constants.R_OK | constants.W_OK);
   const source = await realpath(config.source);
-  for (const path of [config.converted, config.quarantine, config.scratch])
-    if (path) await mkdir(path, { recursive: true });
+  await mkdir(config.scratch, { recursive: true });
+  for (const path of [config.converted, config.quarantine]) {
+    if (!path) continue;
+    const first = await mkdir(path, { recursive: true });
+    if (!first) continue;
+    // Persist the new directory entries up to the first existing ancestor.
+    for (let child = resolve(path); ; child = dirname(child)) {
+      await syncDirectory(dirname(child));
+      if (child === resolve(first) || child === dirname(child)) break;
+    }
+  }
   const converted = config.converted
     ? await realpath(config.converted)
     : undefined;
@@ -139,6 +165,19 @@ export async function prepareDirectories(config: Config): Promise<Config> {
     throw new Error(
       "SCRATCH_DIR must be separate from the library directories",
     );
+  }
+  // An existing scratch directory can be readable, yet mounted read-only.
+  const probe = resolve(scratch, ".cbzxl-check-" + randomUUID());
+  const file = await open(probe, "wx", 0o600);
+  try {
+    await file.writeFile("cbzxl");
+    await file.sync();
+  } finally {
+    try {
+      await file.close();
+    } finally {
+      await unlink(probe);
+    }
   }
   return { ...config, source, converted, quarantine, scratch };
 }
