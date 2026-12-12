@@ -7,7 +7,8 @@ trap 'rm -rf "$tmp"' EXIT
 export GITHUB_OUTPUT="$tmp/output" GITHUB_STEP_SUMMARY="$tmp/summary" GITHUB_RUN_ID=1234 GITHUB_RUN_ATTEMPT=1
 export GITHUB_REPOSITORY_OWNER=TestOwner GITHUB_REPOSITORY=TestOwner/cbzxl VERSION=6.0.0
 export GITHUB_SHA=1234567890123456789012345678901234567890
-export calls="$tmp/calls"
+export calls="$tmp/calls" registry="$tmp/registry"
+mkdir "$registry"
 export X86="sha256:$(printf '1%.0s' {1..64})" ARM="sha256:$(printf '2%.0s' {1..64})"
 export APP_DIGEST="sha256:$(printf '3%.0s' {1..64})" MIGRATOR_DIGEST="sha256:$(printf '4%.0s' {1..64})"
 export GITHUB_EVENT_NAME=release GITHUB_REF_NAME=v6.0.0 STABLE=true IMMUTABLE=6.0.0 PROMOTE_MAJOR=""
@@ -28,6 +29,14 @@ case "$1 $2" in
 esac
 if [[ "$3" == create ]]; then
   echo "$5" >> "$calls"
+  # Stage assembles an index from two platforms. Promotion copies one digest.
+  if [[ $# == 6 ]]; then
+    echo "${6#*@}" > "$registry/${5##*/}"
+  elif [[ "$5" == *cbzxl-migrate:* ]]; then
+    echo "$MIGRATOR_DIGEST" > "$registry/${5##*/}"
+  else
+    echo "$APP_DIGEST" > "$registry/${5##*/}"
+  fi
   exit 0
 fi
 [[ "$3" == inspect ]]
@@ -37,10 +46,14 @@ if [[ "$4" == --raw ]]; then
     {digest:env.ARM, platform:{architecture:"arm64",os:"linux"}}]}'
 elif [[ "$4" == *-amd64 ]]; then echo "$X86"
 elif [[ "$4" == *-arm64 ]]; then echo "$ARM"
-elif [[ "$4" == *":$IMMUTABLE" && -n "${COLLISION:-}" ]]; then echo "$ARM"
-elif ! grep -Fxq "$4" "$calls"; then echo "manifest unknown" >&2; exit 1
-elif [[ "$4" == *cbzxl-migrate:* ]]; then echo "$MIGRATOR_DIGEST"
-else echo "$APP_DIGEST"
+elif [[ "$4" == *"-migrate:$IMMUTABLE" && -n "${COLLISION:-}" ]]; then echo "$ARM"
+elif [[ "$4" == *"-migrate:$IMMUTABLE" && -n "${LOOKUP_ERROR:-}" ]]; then
+  echo "$LOOKUP_ERROR" >&2
+  exit 1
+elif [[ -f "$registry/${4##*/}" ]]; then cat "$registry/${4##*/}"
+else
+  echo "ERROR: $4: not found" >&2
+  exit 1
 fi
 STUB
 cat > "$tmp/gh" <<'STUB'
@@ -66,6 +79,22 @@ if bash scripts/stage-images.sh "$tmp" >/dev/null 2>&1; then exit 1; fi
 : > "$calls"
 if COLLISION=yes bash scripts/promote-images.sh >/dev/null 2>&1; then exit 1; fi
 test ! -s "$calls"
+for failure in \
+  "failed to load child test@$ARM: not found" \
+  "ERROR: ghcr.io/testowner/cbzxl-migrate:$IMMUTABLE: child $ARM: not found" \
+  "ERROR: ghcr.io/testowner/cbzxl:$IMMUTABLE: not found" \
+  "registry service not found" "manifest unknown" "MANIFEST_UNKNOWN" "HTTP 503"; do
+  if LOOKUP_ERROR="$failure" bash scripts/promote-images.sh >/dev/null 2>&1; then
+    echo "Ambiguous lookup did not stop promotion: $failure" >&2
+    exit 1
+  fi
+  if [[ -s "$calls" ]]; then
+    echo "Promotion made writes during a failed lookup: $failure" >&2
+    exit 1
+  fi
+done
+bash scripts/promote-images.sh
+# A retry can verify an identical immutable pair without rewriting it.
 bash scripts/promote-images.sh
 test "$(wc -l < "$calls")" -eq 2
 grep -Fxq "ghcr.io/testowner/cbzxl:6.0.0" "$calls"
