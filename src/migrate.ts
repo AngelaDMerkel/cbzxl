@@ -330,10 +330,16 @@ function importRecords(
     archives.set(text(row["id"], path), id);
     byPath.set(library + "\0" + path, id);
     const review = text(row["review_status"]);
+    // Rust v5 set "reviewed" for every clean conversion. Operator actions
+    // have their own rows, imported separately even when no note was supplied.
+    const automatic = kind === "rust-v5" && review === "reviewed";
     if (
-      (review && !["open", "unreviewed", "none"].includes(review)) ||
+      (!automatic &&
+        review &&
+        !["open", "unreviewed", "none"].includes(review)) ||
       row["review_note"] ||
-      row["reviewed_at"]
+      row["reviewed_at"] ||
+      row["dismissed_until_rescan"]
     )
       insert(target, "issues", {
         archive_id: id,

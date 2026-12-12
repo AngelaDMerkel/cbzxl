@@ -78,11 +78,14 @@ Old queued/running jobs become interrupted history. Pending filesystem
 replacement intents block migration: reconcile them with the old application
 first. No old repair command is resumed.
 
-Imported issues and previous reviews require fresh review. Accepted lossy
-conversions remain protected; failed or rejected attempts do not establish an
-accepted lossy conversion. Missing or unverifiable history stays conservatively
-blocked from further lossy conversion. The oldest format has no per-page
-history, and migration does not invent it.
+Imported issues and operator reviews require fresh review. Rust v5 also
+marked clean archives as reviewed automatically. These automatic statuses
+alone do not create review tasks. Accepted lossy conversions remain protected.
+The app checks Python v3 and Rust v5 archive signatures during discovery,
+including for books renamed before the first scan. Failed or rejected
+attempts do not establish an accepted lossy conversion. Missing or unverifiable
+history stays conservatively blocked from further lossy conversion. The oldest
+format has no per-page history.
 
 Historical snapshots are preserved where available. Current-only format
 inventory does not become fictional historical format data; new scans establish

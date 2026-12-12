@@ -509,3 +509,59 @@ test("source removal is incompatible with a dry run", async () => {
     await fs.rm(f.dir, { recursive: true, force: true });
   }
 });
+
+test("Rust v5 automatic review statuses create no issues while real decisions survive", async () => {
+  const f = await fixture();
+  try {
+    const legacy = new DatabaseSync(f.source);
+    try {
+      legacy.exec(
+        await fs.readFile(
+          new URL("./fixtures/rust-v5.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      legacy.exec(`
+        INSERT INTO schema_migrations VALUES(3,'2026-01-01');
+        INSERT INTO libraries(id,name,root_path,created_at,updated_at)
+          VALUES('lib','Library','/old','2026-01-01','2026-01-01');
+        INSERT INTO archives(id,library_id,path,status,review_status,created_at,updated_at)
+          VALUES (1,'lib','clean.cbz','processed','reviewed','2026-01-01','2026-01-01'),
+                 (2,'lib','note.cbz','processed','reviewed','2026-01-01','2026-01-01'),
+                 (3,'lib','action.cbz','processed','reviewed','2026-01-01','2026-01-01'),
+                 (4,'lib','timestamp.cbz','processed','reviewed','2026-01-01','2026-01-01');
+        UPDATE archives SET review_note='Check next scan' WHERE id=2;
+        INSERT INTO review_actions(archive_id,action,note,created_at)
+          VALUES (3,'dismiss','Operator note','2026-01-02');
+        UPDATE archives SET reviewed_at='2026-01-02' WHERE id=4;
+      `);
+    } finally {
+      legacy.close();
+    }
+    const report = await migrate(f);
+    assert.equal(report.counts.issues, 3);
+    const db = new DatabaseSync(f.target, { readOnly: true });
+    try {
+      assert.deepEqual(
+        db
+          .prepare(
+            `
+        SELECT archive_id, note FROM issues
+        WHERE state='needs_review' AND kind='imported_review' ORDER BY archive_id
+      `,
+          )
+          .all()
+          .map((row) => [row.archive_id, row.note]),
+        [
+          ["2", "Check next scan"],
+          ["3", "Operator note"],
+          ["4", ""],
+        ],
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
