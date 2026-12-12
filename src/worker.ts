@@ -19,8 +19,8 @@ import {
 import { legacyProtection } from "./legacy-fingerprints.ts";
 import { convertPage } from "./codec.ts";
 import type { Tools } from "./codec.ts";
-import { contains, parsePolicy } from "./config.ts";
-import type { Config } from "./config.ts";
+import { contains, parsePolicy, runThreads } from "./config.ts";
+import type { Config, Policy } from "./config.ts";
 import {
   hashFile,
   identity,
@@ -454,6 +454,7 @@ export class Worker {
       !library.enabled
     )
       throw new Error("The queued library is no longer active");
+    const policy = parsePolicy(JSON.parse(run.policy_json), this.config.effort);
     const blocked = await recoverTransfers(this.db, this.config);
     const files = await this.discover(signal),
       seen = new Set<string>();
@@ -465,7 +466,7 @@ export class Worker {
     // Overlap slow filesystem requests, then write in discovery order. Keep
     // transactions short and never hold one over asynchronous I/O. Settle the
     // entire batch before cancellation, shutdown or the next queue claim.
-    const batchSize = Math.min(this.config.threads, 4);
+    const batchSize = Math.min(runThreads(policy, this.config), 4);
     for (let i = 0; i < files.length; i += batchSize) {
       signal.throwIfAborted();
       const batch = files
@@ -529,7 +530,7 @@ export class Worker {
       reconcileProtection(this.db, library.id);
     });
     const complete = !deferred && !blocked.size;
-    if (!complete && parsePolicy(JSON.parse(run.policy_json)).mode === "lossy")
+    if (!complete && policy.mode === "lossy")
       throw new Error(
         "Lossy conversion requires a complete scan. Resolve deferred inputs or transfer conflicts first.",
       );
@@ -545,7 +546,7 @@ export class Worker {
     for (const id of candidates) {
       signal.throwIfAborted();
       this.current!.fraction = 0;
-      await this.process(run, archiveById(this.db, id)!, signal);
+      await this.process(run, archiveById(this.db, id)!, policy, signal);
       this.current!.checked = Number(
         this.db.prepare("SELECT checked FROM runs WHERE id=?").get(run.id)![
           "checked"
@@ -568,9 +569,9 @@ export class Worker {
   private async process(
     run: Run,
     archive: Archive,
+    policy: Policy,
     signal: AbortSignal,
   ): Promise<void> {
-    const policy = parsePolicy(JSON.parse(run.policy_json), this.config.effort);
     const root =
       archive.location === "source"
         ? this.config.source

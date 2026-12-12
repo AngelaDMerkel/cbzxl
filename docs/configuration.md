@@ -16,7 +16,7 @@ app or run `docker compose up -d cbzxl` after editing environment settings.
 | `ALLOWED_HOSTS` | Unset | Additional names or IP addresses accepted in the HTTP `Host` header. |
 | `API_TOKEN` | Unset | Optional bearer token for all API routes. |
 | `ENCODER_EFFORT` | `7` | Default effort, 1–10. A saved UI setting overrides this for new runs. |
-| `CPU_LIMIT` | Up to `2` | Threads per native codec, 1–64. Compose also caps CPU. |
+| `CPU_LIMIT` | Up to `2` | Maximum threads per native codec, 1–64. Also bounds concurrent scan reads. Compose also caps CPU. |
 | `MEMORY_LIMIT_MB` | `2048` | Processing estimate and ImageMagick budget, 128–65536 MB. |
 | `ARCHIVE_STABLE_SECONDS` | `2` | Minimum time since modification before processing. |
 | `MAX_ARCHIVE_MB` | `8192` | Maximum source and expanded archive size, 1–65536 MB. |
@@ -86,6 +86,13 @@ distance greater than zero and at most 3. Resolve deferred inputs and transfer
 conflicts before starting a lossy run. Review details allow a lossless retry
 of an available archive. Each review and reopening records the note and time.
 Reviewing an issue leaves lossy protection in place.
+
+To reduce resource use for a single job, pass `policy.threads` to
+`POST /api/runs`. Use a whole number from 1 through `CPU_LIMIT`. Omitting
+it uses the server limit. A lower limit applies to ImageMagick, JPEG XL
+encoding and decoding, and the number of archives inspected at once
+(up to four). Conversion still processes one archive at a time. Lowering
+`CPU_LIMIT` before restarting also caps previously queued work.
 
 ## Moving an existing library
 

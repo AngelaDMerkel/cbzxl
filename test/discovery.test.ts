@@ -149,9 +149,12 @@ test("overlapping reads stay bounded and retain ordered processing and cache hit
       files,
     );
     reads = 0;
-    const id = enqueue(db, library, parsePolicy({}), "changed");
+    peak = 0;
+    const id = enqueue(db, library, parsePolicy({ threads: 1 }), "changed");
     worker.wake();
     await worker.idle();
+    assert.equal(peak, 1);
+    assert.equal(config.threads, 2);
     assert.equal(db.prepare("SELECT found FROM runs WHERE id=?").get(id)?.found, 0);
     assert.equal(reads, 0);
   } finally {

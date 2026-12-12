@@ -115,7 +115,7 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `GET /api/overview` | Current/previous run, queue length and library totals. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
 | `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
-| `POST /api/runs` | Enqueue `{policy:{mode,effort,distance},scope,archiveId?}`; defaults to lossless changed-source processing. |
+| `POST /api/runs` | Enqueue `{policy:{mode,effort,distance,threads?},scope,archiveId?}`. Defaults to lossless changed-source processing. |
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
 | `GET /api/issues?state=needs_review` | Accumulated review list; `all` includes reviewed records. |
