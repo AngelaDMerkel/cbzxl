@@ -109,7 +109,8 @@ Lossy conversion is available only through explicit run options. Previously
 lossy or uncertain imported history blocks it, and marking an issue reviewed
 does not remove that protection. No automatic quality selection,
 repair actions, notifications, or external integrations run in this version.
-The [batch API](docs/architecture.md#batch-issue-actions) supports lossless
-retries, shared review notes and reopening previously reviewed issues.
+In **Needs attention**, [filter failures and select across pages](docs/configuration.md#reviewing-failures)
+to retry eligible archives in one lossless job, mark issues reviewed with
+one shared note or reopen earlier decisions.
 
 See [configuration](docs/configuration.md) and [architecture](docs/architecture.md).

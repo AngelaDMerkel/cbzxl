@@ -83,9 +83,7 @@ active or pending jobs and the worker processes one archive at a time.
 **Start** uses lossless mode for new, changed or unsuccessful source archives.
 **Settings → Run once** can include all source archives and allows an explicit lossy
 distance greater than zero and at most 3. Resolve deferred inputs and transfer
-conflicts before starting a lossy run. Review details allow a lossless retry
-of an available archive. Each review and reopening records the note and time.
-Reviewing an issue leaves lossy protection in place.
+conflicts before starting a lossy run.
 
 To reduce resource use for a single job, choose **CPU threads** under
 **Run once** or pass `policy.threads` to
@@ -144,6 +142,27 @@ within 60 seconds of its scheduled time. It skips occurrences while the
 library is paused or work is queued or running, and never replays a backlog.
 An unavailable or replaced source directory pauses scheduling with an
 error. Verify the mounted directory before saving the schedule again.
+
+## Reviewing failures
+
+Open **Needs attention** on the overview. Use **All causes** to filter by
+failure type. Select individual issues across pages or use **Select all**
+to include every matching page, then uncheck any exceptions. Changing the
+filter clears the selection. If the list changes before confirmation,
+CBZXL asks you to select again.
+
+- **Retry losslessly** queues one job for the eligible archives. Several
+  issues on the same archive count as one retry. Check the retry and skip
+  counts before choosing **Queue one run**. Unavailable, quarantined,
+  recovered or already queued files are skipped. Files that couldn't be
+  fingerprinted need a regular run before a targeted retry. Use **View run**
+  to inspect the results. Retrying leaves review items open.
+- **Mark reviewed** records one shared note on all selected issues. Under
+  **Reviewed**, choose **Reopen selected** to record a new note and return
+  items to the queue. Both actions preserve files, prior notes and lossy
+  protection. A review decision does not exclude a file from future scans.
+- Expand an archive row and choose **Review item** for individual review
+  history, retry and conversion details.
 
 ## Moving an existing library
 

@@ -135,14 +135,18 @@ UI handlers.
 
 Fetch `GET /api/issues?state=needs_review&kind=processing_failed` to select
 one failure type. Omit `kind` for all causes. The response contains `items`,
-`total`, counts by type in `kinds`, a `version` for the matching set and
+`total`, library-wide state totals in `counts`, counts by type in `kinds`,
+a `version` for the matching set and
 `retryable`, the number of distinct eligible archives. Each item also has
-a boolean `retryable` flag.
+a boolean `retryable` flag, `pendingRetry` and the number of matching open
+issues on its eligible archive in `retryableIssues`.
 
 Send the same state, optional kind and returned version to
 `POST /api/issues/batch`. Choose either `ids` (a nonempty list of issue
-IDs) or `"all": true` for every match across pages. If the selection
-changes, HTTP 409 asks the client to reload it before acting.
+IDs) or `"all": true` for every match across pages. With `all`, send
+`excludeIds` to omit specific matching issues. Changing the set of
+eligible archives or issues invalidates the version. HTTP 409 asks the
+client to reload the selection before acting.
 
 ```json
 {
