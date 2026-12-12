@@ -116,7 +116,7 @@ rejected. Lists accept `limit` (1–200) and `offset`.
 | `GET /api/overview` | Current/previous run, queue length and library totals. |
 | `GET /api/trends?days=90` | Genuine daily size/savings/format points. |
 | `GET /api/settings`, `PATCH /api/settings` | Read configuration; update name, enabled state, effort. |
-| `GET /api/schedule`, `PUT /api/schedule` | Read or replace the active library's [recurring schedule](configuration.md#scheduling-runs). Both return `{schedule, nextRun, error}`. |
+| `GET /api/schedule`, `PUT /api/schedule` | Read or replace the active library's [recurring schedule](configuration.md#scheduling-runs). Both return `{version, schedule, nextRun, error}`. |
 | `POST /api/runs` | Enqueue `{policy:{mode,effort,distance,threads?},scope,archiveId?}`. Defaults to lossless changed-source processing. |
 | `GET /api/runs`, `GET /api/runs/:id` | Run history and paginated archive results. |
 | `POST /api/runs/:id/cancel` | Cancel pending work or stop active encoding safely. |
@@ -138,8 +138,16 @@ one failure type. Omit `kind` for all causes. The response contains `items`,
 `total`, library-wide state totals in `counts`, counts by type in `kinds`,
 a `version` for the matching set and
 `retryable`, the number of distinct eligible archives. Each item also has
-a boolean `retryable` flag, `pendingRetry` and the number of matching open
-issues on its eligible archive in `retryableIssues`.
+a boolean `retryable` flag, `pendingRetry`, `pendingTransfer` and the
+number of matching open issues on its eligible archive in `retryableIssues`.
+An outstanding transfer takes precedence over an earlier conversion result.
+
+The server caches one filter summary per exclusive SQLite connection.
+Pages share the summary while the database is unchanged. Each page
+looks up duplicate counts only for archives it displays. The cache is
+bypassed inside transactions, and a write invalidates it even if the
+transaction rolls back. A fresh summary recomputes the selection version
+from the matching issues and eligible archive identities.
 
 Send the same state, optional kind and returned version to
 `POST /api/issues/batch`. Choose either `ids` (a nonempty list of issue

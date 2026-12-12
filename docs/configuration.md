@@ -102,16 +102,25 @@ interval. Check the first run time, choose the conversion options, turn on
 running. The browser can close. To pause just the schedule, turn the switch
 off and save.
 
-`GET /api/schedule` returns `schedule`,
-`nextRun` (a UTC timestamp) and `error`. All three are null before setup.
+The schedule editor follows changes from other windows until you start
+editing. While a save is pending, any further changes remain unsaved.
+If someone else saves first, your draft stays visible. Reopen Settings to
+load the current schedule before reapplying your changes.
 
-Use `PUT /api/schedule` with a complete JSON object, `Content-Type:
-application/json`, `X-CBZXL-Request: 1`, and the same authorization as
-other API calls. The following example saves a disabled schedule for
+`GET /api/schedule` returns `version`, `schedule`, `nextRun` (a UTC
+timestamp) and `error`. All four are null before setup. Include the returned
+`version` in a PUT to guard against overwriting a newer schedule. Use
+`null` to create a schedule only if none exists. A stale version returns
+HTTP 409. Omitting `version` preserves unconditional writes for existing clients.
+
+Send a complete JSON object to `PUT /api/schedule` with
+`Content-Type: application/json`, `X-CBZXL-Request: 1` and the same authorization as
+other API calls. The following example creates a disabled schedule for
 Mondays, Wednesdays and Fridays at 2 AM in New York.
 
 ```json
 {
+  "version": null,
   "enabled": false,
   "kind": "weekly",
   "days": [1, 3, 5],
@@ -162,7 +171,9 @@ CBZXL asks you to select again.
   items to the queue. Both actions preserve files, prior notes and lossy
   protection. A review decision does not exclude a file from future scans.
 - Expand an archive row and choose **Review item** for individual review
-  history, retry and conversion details.
+  history, retry and conversion details. Cancelling an individual retry
+  keeps your batch selection. A **Transfer conflict** remains visible
+  until the pending transfer is cleared, even if conversion succeeded.
 
 ## Moving an existing library
 
