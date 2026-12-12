@@ -26,6 +26,21 @@ function indexLegacySignatures(db: DatabaseSync): void {
           THEN CASE length(digest) WHEN 40 THEN 'blake2b-160:' ELSE 'blake3:' END || digest
         END AS signature
       FROM history;
+    -- Older records can have the imported size only in archives.size.
+    -- Preserve that one fact before discovery can adopt another file's SHA.
+    -- Leave precise legacy signatures and independently known SHAs alone.
+    INSERT OR IGNORE INTO meta(key, value)
+      SELECT 'legacy_unresolved_size:' || s.id, s.size
+      FROM legacy_signatures s JOIN archives a ON a.id=s.id
+      WHERE NOT s.recorded_size AND s.signature IS NULL AND s.size IS NOT NULL
+        AND (a.fingerprint IS NULL OR length(a.fingerprint)<>64
+             OR lower(a.fingerprint) GLOB '*[^0-9a-f]*');
+    UPDATE legacy_signatures AS s
+      SET size=CAST(m.value AS INTEGER), recorded_size=1
+      FROM meta m
+      WHERE NOT s.recorded_size AND s.signature IS NULL
+        AND m.key='legacy_unresolved_size:' || s.id;
+
     CREATE INDEX temp.legacy_lookup ON legacy_signatures(library_id, signature);
     CREATE INDEX temp.legacy_size ON legacy_signatures(library_id, size)
       WHERE signature IS NULL;

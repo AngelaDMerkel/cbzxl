@@ -177,8 +177,14 @@ test("size alone only protects unresolved imports in the same library", async (t
   assert.equal(await check(), undefined);
 });
 
-for (const restart of [false, true]) {
-  const timing = restart ? "after restarting" : "in the same scan";
+for (const [restart, sparse] of [
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+] as const) {
+  const timing = (restart ? "after restarting" : "in the same scan") +
+    (sparse ? " with only a cached size" : "");
   test(`a same-size replacement cannot clear unresolved legacy protection ${timing}`, async (t) => {
     const root = await fs.mkdtemp(join(tmpdir(), "cbzxl-legacy-replaced-"));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -208,6 +214,15 @@ for (const restart of [false, true]) {
       legacy.close();
     }
     await migrate({ source, sourceRoot: books, target: config.database });
+
+    if (sparse) {
+      // Some pre-existing rows have a size in the archive record alone.
+      const db = openDatabase(config.database);
+      db.prepare("UPDATE archives SET legacy_json=?").run(
+        JSON.stringify({ content_fingerprint: null }),
+      );
+      db.close();
+    }
 
     // Change the page name in both ZIP headers, preserving the archive size.
     const replacement = Buffer.from(
