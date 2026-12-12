@@ -65,6 +65,8 @@ export class Worker {
   error: string | null = null;
   private task: Promise<void> | null = null;
   private abort: AbortController | null = null;
+  unavailable = false;
+  private wakeRequested = false;
   private closing = false;
 
   constructor(db: DatabaseSync, config: Config, tools: Tools) {
@@ -95,24 +97,25 @@ export class Worker {
     }
   }
   wake(): void {
-    if (this.task || this.closing) return;
+    if (this.closing) return;
+    if (this.task) {
+      this.wakeRequested = true;
+      return;
+    }
+    this.wakeRequested = false;
     let failed = false;
     this.task = this.drain()
       .catch((error) => {
         failed = true;
+        this.unavailable = true;
         this.error = error instanceof Error ? error.message : String(error);
         console.error(this.error);
       })
       .finally(() => {
         this.task = null;
-        if (
-          !failed &&
-          !this.closing &&
-          this.db
-            .prepare("SELECT 1 FROM runs WHERE status='queued' LIMIT 1")
-            .get()
-        )
-          this.wake();
+        // A paused queue can contain rows indefinitely. Only an explicit wake
+        // during the final claim needs another pass.
+        if (!failed && this.wakeRequested) this.wake();
       });
   }
   async idle(): Promise<void> {
@@ -129,13 +132,15 @@ export class Worker {
   }
   async close(): Promise<void> {
     this.closing = true;
+    this.unavailable = true;
     this.abort?.abort();
     await this.idle();
   }
 
   private async drain(): Promise<void> {
     while (!this.closing) {
-      const run = nextRun(this.db);
+      const run = nextRun(this.db, this.config.source);
+      this.unavailable = false;
       if (!run) return;
       this.abort = new AbortController();
       this.error = null;
@@ -295,7 +300,11 @@ export class Worker {
 
   private async execute(run: Run, signal: AbortSignal): Promise<void> {
     const library = activeLibrary(this.db, this.config.source);
-    if (library.id !== run.library_id || !library.enabled)
+    if (
+      library.id !== run.library_id ||
+      run.library_root !== library.root_path ||
+      !library.enabled
+    )
       throw new Error("The queued library is no longer active");
     const blocked = await recoverTransfers(this.db, this.config);
     const files = await this.discover(signal),

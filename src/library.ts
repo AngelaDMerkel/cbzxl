@@ -33,6 +33,7 @@ export interface Archive {
 export interface Run {
   id: string;
   library_id: string;
+  library_root: string | null;
   status: string;
   policy_json: string;
   scope: string;
@@ -80,20 +81,10 @@ export function activeLibrary(db: DatabaseSync, source: string): Library {
     .prepare("SELECT * FROM libraries WHERE root_path=?")
     .get(source) as unknown as Library | undefined;
   if (library) return library;
-  const existing = db
-    .prepare("SELECT * FROM libraries")
-    .all() as unknown as Library[];
-  if (existing.length > 1)
+  if (db.prepare("SELECT 1 FROM libraries LIMIT 1").get())
     throw new Error(
-      "SOURCE_DIR must match one imported library; use explicit migration path mappings",
+      "SOURCE_DIR does not match a known library. Restore the original path or explicitly remap the library.",
     );
-  if (existing.length === 1) {
-    db.prepare("UPDATE libraries SET root_path=? WHERE id=?").run(
-      source,
-      existing[0]!.id,
-    );
-    return { ...existing[0]!, root_path: source };
-  }
   const id = randomUUID();
   db.prepare("INSERT INTO libraries(id,name,root_path) VALUES (?,?,?)").run(
     id,
@@ -102,6 +93,40 @@ export function activeLibrary(db: DatabaseSync, source: string): Library {
   );
   return { id, name: "Comics", root_path: source, enabled: 1 };
 }
+export function remapSource(
+  db: DatabaseSync,
+  previous: string,
+  source: string,
+): void {
+  transaction(db, () => {
+    const old = db
+      .prepare("SELECT id FROM libraries WHERE root_path=?")
+      .all(previous);
+    if (
+      old.length !== 1 ||
+      db.prepare("SELECT 1 FROM libraries WHERE root_path=?").get(source)
+    )
+      throw new Error(
+        "Expected one known old root and a new, unused SOURCE_DIR",
+      );
+    if (
+      db.prepare("SELECT 1 FROM transfers LIMIT 1").get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM runs WHERE status IN ('queued','running','stopping') LIMIT 1",
+        )
+        .get()
+    )
+      throw new Error(
+        "Resolve pending transfers and finish or cancel queued work before remapping",
+      );
+    db.prepare("UPDATE libraries SET root_path=? WHERE id=?").run(
+      source,
+      old[0]!["id"]!,
+    );
+  });
+}
+
 export function archiveById(db: DatabaseSync, id: string): Archive | undefined {
   return db.prepare("SELECT * FROM archives WHERE id=?").get(id) as unknown as
     | Archive
@@ -258,30 +283,39 @@ export function enqueue(
   scope: string,
   path: string | null = null,
 ): string {
-  if (!library.enabled) throw new Error("The library is disabled");
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM libraries WHERE id=? AND root_path=? AND enabled=1",
+      )
+      .get(library.id, library.root_path)
+  )
+    throw new Error("The library is disabled or has moved");
   if (!["changed", "all"].includes(scope))
     throw new Error("scope must be changed or all");
   const queued = Number(
     db
       .prepare(
-        "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running')",
+        "SELECT count(*) AS n FROM runs WHERE status IN ('queued','running','stopping')",
       )
       .get()!["n"],
   );
   if (queued >= 20) throw new Error("The job queue is full");
   const id = randomUUID();
   db.prepare(
-    "INSERT INTO runs(id,library_id,source,status,policy_json,scope,archive_id,queued_at) VALUES (?,?,'manual','queued',?,?,?,?)",
-  ).run(id, library.id, json(policy), scope, path, now());
+    "INSERT INTO runs(id,library_id,library_root,source,status,policy_json,scope,archive_id,queued_at) VALUES (?,?,?,'manual','queued',?,?,?,?)",
+  ).run(id, library.id, library.root_path, json(policy), scope, path, now());
   return id;
 }
-export function nextRun(db: DatabaseSync): Run | undefined {
+export function nextRun(db: DatabaseSync, root: string): Run | undefined {
   return transaction(db, () => {
     const run = db
       .prepare(
-        "SELECT * FROM runs WHERE status='queued' ORDER BY queued_at,id LIMIT 1",
+        `SELECT r.* FROM runs r JOIN libraries l ON r.library_id=l.id
+         WHERE r.status='queued' AND l.enabled=1 AND l.root_path=?
+         ORDER BY r.queued_at,r.id LIMIT 1`,
       )
-      .get() as unknown as Run | undefined;
+      .get(root) as unknown as Run | undefined;
     if (run)
       db.prepare(
         "UPDATE runs SET status='running',started_at=? WHERE id=?",
