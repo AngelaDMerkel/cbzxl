@@ -4,8 +4,9 @@ A small comic archive optimizer: TypeScript, SQLite, and a desktop web interface
 No database server, frontend framework, or background service fleet.
 
 CBZXL converts JPEG, PNG, TIFF, and BMP pages inside CBZ archives to JPEG XL.
-Lossless is the default. Existing JPEG XL pages stay untouched. A page and its
-rebuilt archive must both become smaller before the source is replaced.
+Lossless is the default. CBZXL preserves existing JPEG XL, WebP, GIF, and AVIF
+pages byte for byte, including AVIF sequences. A page and its rebuilt archive
+must both become smaller before the source is replaced.
 
 The overview shows the current run, previous run, library statistics, and two
 dated trends: library size with cumulative savings, and image format counts.

@@ -18,6 +18,7 @@ export type Format =
   | "JPEG XL"
   | "WebP"
   | "GIF"
+  | "AVIF"
   | "Other";
 export type Formats = Partial<Record<Format, number>>;
 export class ArchiveError extends Error {
@@ -46,7 +47,7 @@ export interface ArchiveContents {
   comment: string;
 }
 
-export function imageFormat(header: Buffer): Format {
+export function imageFormat(header: Buffer, fileSize?: number): Format {
   if (header.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) return "JPEG";
   if (
     header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
@@ -74,6 +75,18 @@ export function imageFormat(header: Buffer): Format {
     return "WebP";
   if (["GIF87a", "GIF89a"].includes(header.subarray(0, 6).toString()))
     return "GIF";
+  if (header.length >= 16 && header.toString("latin1", 4, 8) === "ftyp") {
+    // The file type box can extend beyond the 32-byte probe, especially for sequences.
+    const boxSize = header.readUInt32BE(0);
+    const brand = header.toString("latin1", 8, 12);
+    if (
+      (brand === "avif" || brand === "avis") &&
+      boxSize >= 20 &&
+      boxSize % 4 === 0 &&
+      (fileSize === undefined || boxSize + 8 <= fileSize)
+    )
+      return "AVIF";
+  }
   return "Other";
 }
 const extensions: Record<Format, string> = {
@@ -84,6 +97,7 @@ const extensions: Record<Format, string> = {
   "JPEG XL": ".jxl",
   WebP: ".webp",
   GIF: ".gif",
+  AVIF: ".avif",
   Other: ".bin",
 };
 
@@ -212,7 +226,7 @@ export async function readArchive(
         );
       record.size = bytes;
       record.hash = hash.digest("hex");
-      record.format = imageFormat(header);
+      record.format = imageFormat(header, bytes);
       if (outputPath) {
         record.path = join(
           destination!,
