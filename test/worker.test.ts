@@ -361,6 +361,105 @@ test("a source changed after discovery is deferred and re-inherits its lossy pro
   }
 });
 
+async function writeBook(path: string, files: Record<string, Buffer>) {
+  const zip = new yazl.ZipFile();
+  const written = pipeline(zip.outputStream as Readable, createWriteStream(path));
+  for (const [name, data] of Object.entries(files)) {
+    const options = { compress: false, fileComment: "Keep " + name };
+    zip.addBuffer(data, name, options);
+  }
+  zip.end({ comment: "Book comment", forceZip64Format: false });
+  await written;
+}
+
+test("AVIF stills and sequences stay byte-identical in untouched and rebuilt archives", async () => {
+  const f = await fixture();
+  try {
+    // Synthetic 8x8 still (ImageMagick) and two-frame 32x32 sequence (FFmpeg).
+    const pages = {
+      "01.avif": await fs.readFile(
+        new URL("./fixtures/still.avif", import.meta.url),
+      ),
+      "02.avif": await fs.readFile(
+        new URL("./fixtures/sequence.avif", import.meta.url),
+      ),
+    };
+    const only = join(f.config.source, "only.cbz"),
+      mixed = join(f.config.source, "mixed.cbz");
+    await writeBook(only, pages);
+    const original = await hashFile(only);
+    await writeBook(mixed, {
+      ...pages,
+      "ComicInfo.xml": Buffer.from("<ComicInfo>Keep metadata</ComicInfo>"),
+      "03.bmp": execFileSync(f.tools.imagemagick, [
+        "-size",
+        "256x256",
+        "gradient:blue-white",
+        "-depth",
+        "8",
+        "BMP3:-",
+      ]),
+    });
+    const before = await readArchive(mixed, f.config);
+    const run = await f.run();
+    assert.equal(run["failed"], 0);
+    assert.equal(run["unchanged"], 1);
+    assert.equal(run["optimized"], 1);
+    assert.equal(await hashFile(only), original);
+    const after = await readArchive(mixed, f.config);
+    assert.deepEqual(after.formats, { AVIF: 2, "JPEG XL": 1 });
+    assert.equal(after.comment, before.comment);
+    assert.deepEqual(after.entries.slice(0, 3), before.entries.slice(0, 3));
+    assert.equal(after.entries[3]!.name, "03.jxl");
+    assert.equal(
+      f.db
+        .prepare(
+          "SELECT count(*) AS n FROM pages WHERE source_format='AVIF' AND outcome='unchanged'",
+        )
+        .get()!["n"],
+      4,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("unidentified image entries still require review even with an AVIF filename", async () => {
+  const f = await fixture();
+  try {
+    const sequence = await fs.readFile(
+      new URL("./fixtures/sequence.avif", import.meta.url),
+    );
+    const otherBrand = Buffer.from(sequence);
+    otherBrand.write("heic", 8);
+    const originals = new Map<string, string>();
+    for (const [name, data] of Object.entries({
+      "._page.avif": Buffer.from("0005160700020000", "hex"),
+      "empty.avif": Buffer.alloc(0),
+      "unknown.avif": Buffer.from("unidentified page"),
+      "truncated.avif": sequence.subarray(0, 32),
+      "other-brand.avif": otherBrand,
+    })) {
+      const source = join(f.config.source, name + ".cbz");
+      await writeBook(source, { [name]: data });
+      originals.set(source, await hashFile(source));
+    }
+    assert.equal((await f.run())["failed"], originals.size);
+    assert.equal(
+      f.db
+        .prepare(
+          "SELECT count(*) AS n FROM issues WHERE kind='unsupported' AND state='needs_review'",
+        )
+        .get()!["n"],
+      originals.size,
+    );
+    for (const [source, original] of originals)
+      assert.equal(await hashFile(source), original);
+  } finally {
+    await f.close();
+  }
+});
+
 test("ordinary ZIP directory records survive a successful conversion", async () => {
   const f = await fixture();
   try {
